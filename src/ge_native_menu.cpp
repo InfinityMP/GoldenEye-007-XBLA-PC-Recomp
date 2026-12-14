@@ -27,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -203,6 +204,10 @@ struct Row {
   std::function<void()> action;         // Action; Toggle / Choice: after the change
   std::function<std::string()> value;   // Label / custom value text
   int max_len = 15;                     // Text
+  // Text rows of a mod's page (cvar: an interned key): the typed text goes here, not to a cvar,
+  // and value() is the text shown. field_flags: GE_FIELD_*.
+  std::function<void(const std::string&)> commit;
+  int field_flags = 0;
 };
 
 std::string GetS(const char* cvar) { return rex::cvar::GetFlagByName(cvar); }
@@ -384,6 +389,8 @@ const char* g_capture_cvar = nullptr;  // key capture or text entry target
 bool g_capture_text = false;
 int g_capture_max = 15;
 std::string g_text_buffer;
+std::function<void(const std::string&)> g_capture_commit;  // a mod's field: where Enter sends the text
+int g_capture_flags = 0;                                   // GE_FIELD_* of that field
 bool g_capture_armed = false;  // all keys released since capture began
 int g_slider_row = -1;         // slider being dragged
 int g_hover = -1;
@@ -925,9 +932,15 @@ std::vector<Row> BuildPage(Page page) {
       AddAction(rows, "LAN Address:", [] { CycleLanAddress(); }, [] { return LanAddressText(); });
       rows.push_back(Row{RowKind::Label, "This PC's Address:", nullptr, {}, 0, 1, 0.1f, nullptr,
                          [] { return AddressInUseText(); }});
-      Row name{RowKind::Text, "Player Name:", "ge_username"};
-      name.max_len = 15;
-      rows.push_back(name);
+      if (const std::string locked = ge::plugins::LockedPlayerName(); !locked.empty()) {
+        // A mod signed the player in online (its gamertag): shown, not editable, until it lets go.
+        rows.push_back(Row{RowKind::Label, "Player Name:", nullptr, {}, 0, 1, 0.1f, nullptr,
+                           [locked] { return locked; }});
+      } else {
+        Row name{RowKind::Text, "Player Name:", "ge_username"};
+        name.max_len = 15;
+        rows.push_back(name);
+      }
       // Mods' pages (a mod that carries System Link, say): one row each.
       for (const auto& p : ge::plugins::Pages()) {
         const int id = p.id;
@@ -949,7 +962,19 @@ std::vector<Row> BuildPage(Page page) {
       // A mod's own page: its rows, as it gives them each frame.
       const int id = g_mod_page;
       for (const auto& pr : ge::plugins::PageRows(id)) {
-        if (pr.kind == GE_ROW_ACTION) {
+        if (pr.kind == GE_ROW_FIELD) {
+          // The capture follows its row by this key's address, kept for the run.
+          static std::set<std::string> keys;
+          const char* key = keys.insert("mod:" + std::to_string(id) + ":" + std::to_string(pr.action)).first->c_str();
+          const int action = pr.action;
+          const std::string value = pr.value;
+          Row r{RowKind::Text, pr.label, key};
+          r.max_len = pr.max_len;
+          r.field_flags = pr.flags;
+          r.value = [value] { return value; };
+          r.commit = [id, action](const std::string& text) { ge::plugins::PageFieldSet(id, action, text); };
+          rows.push_back(std::move(r));
+        } else if (pr.kind == GE_ROW_ACTION) {
           const int action = pr.action;
           const std::string value = pr.value;
           AddAction(rows, pr.label.c_str(), [id, action] { ge::plugins::PageAct(id, action); },
@@ -990,9 +1015,12 @@ std::string ValueText(const Row& r, int index) {
         std::snprintf(buf, sizeof(buf), "+%d", static_cast<int>(std::lround(GetF(r.cvar))));
       return buf;
     }
-    case RowKind::Text:
-      if (g_capture_text && g_capture_cvar == r.cvar) return g_text_buffer + "_";
-      return GetS(r.cvar);
+    case RowKind::Text: {
+      const bool typing = g_capture_text && g_capture_cvar == r.cvar;
+      std::string text = typing ? g_text_buffer : r.commit ? (r.value ? r.value() : "") : GetS(r.cvar);
+      if (r.field_flags & GE_FIELD_PASSWORD) text.assign(text.size(), '*');
+      return typing ? text + "_" : text;
+    }
     case RowKind::Key:
       if (!g_capture_text && g_capture_cvar == r.cvar) return "Press a key...";
       return KeyText(r.cvar);
@@ -1154,6 +1182,8 @@ bool AnyKeyDown() {
 void EndCapture() {
   g_capture_cvar = nullptr;
   g_capture_text = false;
+  g_capture_commit = nullptr;
+  g_capture_flags = 0;
   ge::SetRebindCapturing(false);
 }
 
@@ -1186,7 +1216,10 @@ void UpdateCapture() {
     was_down[vk] = down;
     if (!edge) continue;
     if (vk == VK_RETURN || vk == VK_ESCAPE) {
-      if (vk == VK_RETURN) SetS(g_capture_cvar, g_text_buffer);
+      if (vk == VK_RETURN) {
+        if (g_capture_commit) g_capture_commit(g_text_buffer);
+        else SetS(g_capture_cvar, g_text_buffer);
+      }
       EndCapture();
       g_capture_armed = false;
       std::memset(was_down, 0, sizeof(was_down));
@@ -1204,6 +1237,10 @@ void UpdateCapture() {
     else if (vk == VK_OEM_PERIOD || vk == VK_DECIMAL) c = '.';
     else if (vk == VK_OEM_MINUS || vk == VK_SUBTRACT) c = shift ? '_' : '-';
     else if (vk == VK_SPACE) c = ' ';
+    else if ((g_capture_flags & GE_FIELD_ADDRESS) && vk == VK_OEM_1 && shift) c = ':';
+    else if ((g_capture_flags & GE_FIELD_ADDRESS) && (vk == VK_OEM_2 || vk == VK_DIVIDE)) c = '/';
+    if ((g_capture_flags & GE_FIELD_DIGITS) && !(c >= '0' && c <= '9')) c = 0;
+    if ((g_capture_flags & GE_FIELD_ADDRESS) && c == ' ') c = 0;
     if (c && static_cast<int>(g_text_buffer.size()) < g_capture_max) g_text_buffer.push_back(c);
   }
 }
@@ -1213,8 +1250,10 @@ void BeginCapture(const Row& r) {
   g_capture_text = (r.kind == RowKind::Text);
   g_capture_max = r.max_len;
   g_capture_armed = false;
+  g_capture_commit = r.commit;
+  g_capture_flags = r.field_flags;
   ge::TakeWheelNotch();  // drop notches from before the capture
-  if (g_capture_text) g_text_buffer = GetS(r.cvar);
+  if (g_capture_text) g_text_buffer = r.commit ? (r.value ? r.value() : "") : GetS(r.cvar);
   ge::SetRebindCapturing(true);
 }
 
@@ -2591,7 +2630,8 @@ bool ge_card_update() {
   g_card_hover = false;
   g_card_arrow = 0;
   const uint32_t player = LD32(base, kCardPlayer);
-  g_card_local = player && LocalPlayer(base, player);
+  // A name a mod locked (an online gamertag) is not changed on the card either.
+  g_card_local = player && LocalPlayer(base, player) && ge::plugins::LockedPlayerName().empty();
   if (!g_card_local || g_capture_cvar) return false;
   const int32_t state = static_cast<int32_t>(LD32(base, kCardState));
   if (state == 4 || state == 6 || state == 7) return false;  // a sub-page is open

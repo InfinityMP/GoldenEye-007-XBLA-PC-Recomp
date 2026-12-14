@@ -20,6 +20,7 @@ struct PageRow {
   int kind = 0;  // GE_ROW_*
   std::string label, value;
   int action = 0;
+  int flags = 0, max_len = 0;  // FIELD rows
 };
 struct PageEntry {
   int id = 0;
@@ -28,6 +29,13 @@ struct PageEntry {
 std::vector<PageEntry> Pages();
 std::vector<PageRow> PageRows(int id);
 void PageAct(int id, int action);
+void PageFieldSet(int id, int action, const std::string& text);
+
+// The player name a mod locked (its online gamertag), "" when none: the menus show it and do not
+// let the name be changed. Any thread.
+std::string LockedPlayerName();
+// The game's thread, each input poll: a lock taken or let go since applies to the game's name.
+void ApplyNameLock();
 
 }  // namespace ge::plugins
 

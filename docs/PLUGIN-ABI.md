@@ -46,6 +46,7 @@ reordered or removed, and a plugin checks `GE_PLUGIN_HAS(api, field)` before it 
 | `setting_get`, `setting_set` | the mod's settings, `<saves>/mod-settings/<mod>.ini` |
 | `syslink_set`, `syslink_deliver`, `lan_address` | the System Link transport (below) |
 | `player_name`, `set_player_name` | the name other players see (Online Settings > Player Name) |
+| `lock_player_name` | the name locked to the mod's (an online gamertag): the menus show it and don't let it change; NULL lets go |
 | `page_set` | a page of the mod's own in the game's menu (below) |
 | `on_exit` | called once when the game closes, whatever closes it |
 
@@ -73,9 +74,11 @@ unchanged.
 ## A page in the menu
 
 `page_set` adds a row (`entry`) to Help & Options > Online Settings that opens the mod's page. Each frame the
-page is shown, `rows()` fills up to 24 rows: `GE_ROW_HEADER`, `GE_ROW_INFO` (label and an optional value),
-`GE_ROW_WARN`, and `GE_ROW_ACTION` (pressable: `act(user, action)`). The game adds Done. A line holds about 38
-characters.
+page is shown, `rows()` fills up to 16 rows: `GE_ROW_HEADER`, `GE_ROW_INFO` (label and an optional value),
+`GE_ROW_WARN`, `GE_ROW_ACTION` (pressable: `act(user, action)`), and `GE_ROW_FIELD` (a text the player types:
+`value` is the text, `flags` say what the keyboard lets in, `GE_FIELD_DIGITS`, `GE_FIELD_PASSWORD`,
+`GE_FIELD_ADDRESS`; Enter calls `field_set(user, action, text)`, Esc leaves it). The game adds Done. A line holds
+about 38 characters, and ten rows fit at full spacing; more are drawn closer.
 
 ## Several copies on one PC
 

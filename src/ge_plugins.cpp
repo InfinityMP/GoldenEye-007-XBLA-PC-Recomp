@@ -342,14 +342,39 @@ int ApiSyslinkDeliver(uint16_t port, uint32_t from, uint16_t from_port, const ui
 
 uint32_t ApiLanAddress() { return rex::kernel::xam::GeLanAddressInUse(); }
 
+// The locked player name (lock_player_name): its owner and the name, "" when none. Applied to the
+// game on its own thread (ApplyNameLock), as the menus apply a new name.
+GePlugin* g_name_owner = nullptr;
+std::string g_locked_name;
+std::atomic<bool> g_name_lock_changed{false};
+
 const char* ApiPlayerName() {
   static thread_local std::string name;
-  name = rex::cvar::GetFlagByName("ge_username");
+  name = LockedPlayerName();
+  if (name.empty()) name = rex::cvar::GetFlagByName("ge_username");
   return name.c_str();
 }
 void ApiSetPlayerName(const char* name) {
-  if (!name) return;
+  if (!name || !LockedPlayerName().empty()) return;
   ge::ApplyPlayerName(name);
+}
+
+void ApiLockPlayerName(GePlugin* self, const char* name) {
+  if (!self) return;
+  std::string want = name ? std::string(name).substr(0, 15) : std::string();
+  {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_name_owner && g_name_owner != self) {
+      REXLOG_WARN("[mods] {} asked to lock the player name, but {} holds it", self->mod, g_name_owner->mod);
+      return;
+    }
+    if (want == g_locked_name) return;
+    g_name_owner = want.empty() ? nullptr : self;
+    g_locked_name = want;
+  }
+  if (want.empty()) REXLOG_INFO("[mods] {} let go of the player name", self->mod);
+  else REXLOG_INFO("[mods] {} locked the player name to '{}'", self->mod, want);
+  g_name_lock_changed.store(true);
 }
 
 int ApiPageSet(GePlugin* self, const GePluginPage* page) {
@@ -395,6 +420,7 @@ void BuildApi() {
   g_api.set_player_name = ApiSetPlayerName;
   g_api.page_set = ApiPageSet;
   g_api.on_exit = ApiOnExit;
+  g_api.lock_player_name = ApiLockPlayerName;
 }
 
 // ---- loading ----
@@ -566,7 +592,7 @@ std::vector<PageRow> PageRows(int id) {
   }
   std::vector<PageRow> out;
   if (!page) return out;
-  std::array<GePluginRow, 24> rows{};
+  std::array<GePluginRow, 16> rows{};
   const int n = std::clamp(page->rows(page->user, rows.data(), int(rows.size())), 0,
                            int(rows.size()));
   for (int i = 0; i < n; ++i) {
@@ -575,19 +601,42 @@ std::vector<PageRow> PageRows(int id) {
     r.label = rows[i].label ? rows[i].label : "";
     r.value = rows[i].value ? rows[i].value : "";
     r.action = rows[i].action;
+    r.flags = rows[i].flags;
+    r.max_len = rows[i].max_len > 0 ? std::min(rows[i].max_len, 64) : 32;
+    if (r.kind == GE_ROW_FIELD && !page->field_set) r.kind = GE_ROW_INFO;
     out.push_back(std::move(r));
   }
   return out;
 }
 
+namespace {
+std::optional<GePluginPage> FindPage(int id) {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  for (const auto& p : g_plugins)
+    if (p->page && p->page_id == id) return p->page;
+  return std::nullopt;
+}
+}  // namespace
+
 void PageAct(int id, int action) {
-  std::optional<GePluginPage> page;
-  {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    for (const auto& p : g_plugins)
-      if (p->page && p->page_id == id) page = p->page;
-  }
+  const auto page = FindPage(id);
   if (page && page->act) page->act(page->user, action);
+}
+
+void PageFieldSet(int id, int action, const std::string& text) {
+  const auto page = FindPage(id);
+  if (page && page->field_set) page->field_set(page->user, action, text.c_str());
+}
+
+std::string LockedPlayerName() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  return g_locked_name;
+}
+
+void ApplyNameLock() {
+  if (!g_name_lock_changed.exchange(false)) return;
+  const std::string locked = LockedPlayerName();
+  ge::ApplyPlayerName(locked.empty() ? rex::cvar::GetFlagByName("ge_username") : locked);
 }
 
 }  // namespace ge::plugins

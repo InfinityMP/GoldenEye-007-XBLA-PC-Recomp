@@ -59,18 +59,30 @@ typedef struct GeSyslinkTransport {
 
 /* ---- A page of the plugin's own in the game's menu (Help & Options > Online Settings) ------------
  * rows() fills up to `max` rows each frame the page is shown; strings must stay valid until the next
- * rows() call. A press on an ACTION row calls act(user, row.action). */
+ * rows() call. A press on an ACTION row calls act(user, row.action). A FIELD row is a text the player
+ * types (keyboard): pressed, it shows `value` with a cursor; Enter ends it and calls
+ * field_set(user, row.action, text), Esc ends it unchanged. The game adds the page's Done row. A line
+ * holds about 38 characters; ten rows fit at full spacing, more are drawn closer (at most 16). */
 enum {
   GE_ROW_HEADER = 0, /* a title line */
   GE_ROW_INFO = 1,   /* label, and value on the right if set */
   GE_ROW_WARN = 2,   /* label, shown as a warning */
-  GE_ROW_ACTION = 3  /* label (and value), pressable */
+  GE_ROW_ACTION = 3, /* label (and value), pressable */
+  GE_ROW_FIELD = 4   /* label, and the text in value: pressable, typed (flags, max_len) */
+};
+/* FIELD rows: what the keyboard lets in. 0: letters, digits, space, . - _ */
+enum {
+  GE_FIELD_DIGITS = 1,   /* digits only */
+  GE_FIELD_PASSWORD = 2, /* shown as dots */
+  GE_FIELD_ADDRESS = 4   /* also : and / (a host:port or a URL) */
 };
 typedef struct GePluginRow {
   int kind;
   const char* label;
   const char* value; /* NULL: none */
-  int action;        /* ACTION rows: passed to act() */
+  int action;        /* ACTION and FIELD rows: passed to act() / field_set() */
+  int flags;         /* FIELD rows: GE_FIELD_* */
+  int max_len;       /* FIELD rows: the most characters; 0: 32 */
 } GePluginRow;
 
 typedef struct GePluginPage {
@@ -79,6 +91,8 @@ typedef struct GePluginPage {
   const char* entry; /* the row on Online Settings that opens the page, e.g. "Online Play" */
   int (*rows)(void* user, GePluginRow* out, int max);
   void (*act)(void* user, int action);
+  /* A FIELD row's new text (UTF-8). May be NULL when the page has no FIELD rows. */
+  void (*field_set)(void* user, int action, const char* text);
 } GePluginPage;
 
 typedef struct GePluginApi {
@@ -122,6 +136,12 @@ typedef struct GePluginApi {
 
   /* Called once when the game closes, on any thread, before the process ends. */
   void (*on_exit)(GePlugin* self, void (*fn)(void* user), void* user);
+
+  /* Locks the player name to `name` (the player's online gamertag, say; at most 15 characters are
+   * shown): the game plays under it, and its menus show it without letting it be changed. NULL lets
+   * go: the player's own name again. One plugin holds the lock: the first. Any thread; the game takes
+   * the change at its next input poll. */
+  void (*lock_player_name)(GePlugin* self, const char* name);
 } GePluginApi;
 
 #define GE_PLUGIN_HAS(api, field) \

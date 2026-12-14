@@ -74,7 +74,7 @@ void ge_fix_mp_menu_branch() {
 // The game window (found when it has focus); defined with the mouse code.
 HWND g_game_hwnd_for_resize();
 namespace ge { void ApplyPlayerName(const std::string& requested); }
-namespace ge::plugins { void RunExitHooks(); }  // ge_plugins.cpp: mods' on_exit
+namespace ge::plugins { void RunExitHooks(); void ApplyNameLock(); }  // ge_plugins.cpp
 namespace ge { void PersistSettings(); }  // ge_native_menu.cpp: save ge.toml
 namespace ge { bool NativeRendererActive(); }  // ge_native_menu.cpp: fixed for the run
 namespace ge { void TestEnterText(const std::string& text); }  // ge_native_menu.cpp
@@ -6951,6 +6951,7 @@ void ge_inject_keyboard(PPCRegister& /*r11*/) {
   // Restore missing XBLA music transitions regardless of whether keyboard or
   // mouse-look support is enabled.
   ge_missing_music_tick(*ctx, base);
+  ge::plugins::ApplyNameLock();  // a mod locked the name to its gamertag, or let go
   ge_rename_tick(*ctx, base);  // a player name changed in a menu
   // Multiplayer lobby (menu 31) or player card (37): remembered so the
   // "STARTING MATCH" notice can show while the match loads (no polls then).

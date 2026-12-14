@@ -8,6 +8,7 @@
 // the layout geometry stays the same.
 
 #include "ge_menu.h"
+#include "ge_plugins.h"  // LockedPlayerName
 #include "ge_postfx.h"
 
 #include <rex/cvar.h>
@@ -743,6 +744,12 @@ void GeMenuDialog::DrawContent(ImGuiIO& /*io*/) {
       }
 
       ImGui::TextColored(ImColor(kInk), "Username");
+      if (const std::string locked = ge::plugins::LockedPlayerName(); !locked.empty()) {
+        // A mod signed the player in online: its gamertag is the name until it lets go.
+        ImGui::TextColored(ImColor(kInk), "%s", locked.c_str());
+        ImGui::TextColored(ImColor(kInkDim), "(your online gamertag: sign out in Online to change it)");
+        break;
+      }
       ImGui::SetNextItemWidth(content_w * 0.85f);
       ImGui::InputText("##ge_user", username_buf_, sizeof(username_buf_));
       ImGui::TextColored(ImColor(kInkDim), "(shown to other players, max 15 characters)");
