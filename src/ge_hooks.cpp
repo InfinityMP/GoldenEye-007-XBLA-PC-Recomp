@@ -74,6 +74,7 @@ void ge_fix_mp_menu_branch() {
 // The game window (found when it has focus); defined with the mouse code.
 HWND g_game_hwnd_for_resize();
 namespace ge { void ApplyPlayerName(const std::string& requested); }
+namespace ge::plugins { void RunExitHooks(); }  // ge_plugins.cpp: mods' on_exit
 namespace ge { void PersistSettings(); }  // ge_native_menu.cpp: save ge.toml
 namespace ge { bool NativeRendererActive(); }  // ge_native_menu.cpp: fixed for the run
 namespace ge { void TestEnterText(const std::string& text); }  // ge_native_menu.cpp
@@ -192,6 +193,7 @@ void ResizeGameWindow(int w, int h) {
 
 void RestartSelf() {
   LaunchSelfDetached();
+  ge::plugins::RunExitHooks();
   _exit(0);
 }
 
@@ -200,6 +202,7 @@ void RestartSelf() {
 // Windows ended in a heap-corruption crash (0xc0000374) every time.
 void ExitGame(const char* why) {
   REXLOG_INFO("Game {}", why);
+  ge::plugins::RunExitHooks();
   rex::FlushLogging();
   _exit(0);
 }
@@ -330,6 +333,7 @@ LONG WINAPI ge_crash_filter(EXCEPTION_POINTERS* ep) {
 }
 void log_closing(const char* why) {
   REXLOG_INFO("Game {}", why);
+  ge::plugins::RunExitHooks();
   rex::FlushLogging();
 }
 // Ends the C runtime takes without an exception the filter above sees: abort()

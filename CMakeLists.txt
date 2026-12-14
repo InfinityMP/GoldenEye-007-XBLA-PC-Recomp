@@ -46,6 +46,7 @@ set(GE_SOURCES
     src/ge_hit_fixes.cpp
     src/ge_bullet_holes.cpp
     src/ge_setup.cpp
+    src/ge_plugins.cpp
 )
 # The native renderer (Plume, XenosRecomp, Microsoft's shader compiler), the
 # GPU detection behind Render Scale "Auto" and the LAN adapter names / firewall
@@ -312,6 +313,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
             "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt" "$<TARGET_FILE_DIR:ge>")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/packaging/native_pipelines.txt")
+endif()
+
+# The probe plugin (tools/plugin): a mod that carries System Link over its own UDP sockets
+# between copies on one PC, to prove the plugin API end to end (docs/PLUGIN-ABI.md). Built
+# into <build>/mods/probe/plugin; never part of a release.
+option(GE_BUILD_PROBE_PLUGIN "Build the probe plugin (mods/probe)" ON)
+if(GE_BUILD_PROBE_PLUGIN)
+    add_subdirectory(tools/plugin)
 endif()
 
 # Linux: the setup program GoldenEye 007.sh starts before the first run (the

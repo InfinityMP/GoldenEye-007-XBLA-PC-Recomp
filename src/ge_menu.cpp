@@ -734,24 +734,13 @@ void GeMenuDialog::DrawContent(ImGuiIO& /*io*/) {
     case 3: {  // ONLINE
       // Load the cvars into the edit buffers once, the first time the tab opens
       // (so typing doesn't fight a per-frame reload).
+      // The player name only: System Link over the internet is a mod's job
+      // (the plugin API's System Link transport), not a setting here.
       if (!online_loaded_) {
         online_loaded_ = true;
         std::snprintf(username_buf_, sizeof(username_buf_), "%s",
                       rex::cvar::GetFlagByName("ge_username").c_str());
-        std::snprintf(server_buf_, sizeof(server_buf_), "%s",
-                      rex::cvar::GetFlagByName("ge_online_server").c_str());
-        online_enable_ = GetCvarB("ge_online_enable");
-        online_port_ = std::atoi(rex::cvar::GetFlagByName("ge_online_port").c_str());
-        if (online_port_ <= 0 || online_port_ > 65535) online_port_ = 31000;
       }
-
-      ImGui::TextWrapped(
-          "Play with friends over a shared server. One person runs the server "
-          "(GoldeneyeServer -- see DEPLOY.md) and shares its address; everyone "
-          "enters that same address here.");
-      ImGui::Spacing();
-      ImGui::Separator();
-      ImGui::Spacing();
 
       ImGui::TextColored(ImColor(kInk), "Username");
       ImGui::SetNextItemWidth(content_w * 0.85f);
@@ -759,40 +748,16 @@ void GeMenuDialog::DrawContent(ImGuiIO& /*io*/) {
       ImGui::TextColored(ImColor(kInkDim), "(shown to other players, max 15 characters)");
       ImGui::Spacing();
 
-      ImGui::TextColored(ImColor(kInk), "Server address");
-      ImGui::SetNextItemWidth(content_w * 0.85f);
-      ImGui::InputText("##ge_server", server_buf_, sizeof(server_buf_));
-      ImGui::TextColored(ImColor(kInkDim),
-                         "(IP or hostname -- your own server, or a playit.gg / Hamachi address)");
-      ImGui::Spacing();
-
-      ImGui::TextColored(ImColor(kInk), "Server port");
-      ImGui::SetNextItemWidth(content_w * 0.85f);
-      ImGui::InputInt("##ge_port", &online_port_, 0, 0);  // 0,0 = no +/- step buttons
-      ImGui::TextColored(ImColor(kInkDim), "(must match the port the host started the server with)");
-      ImGui::Spacing();
-
-      ImGui::Checkbox("Enable online play", &online_enable_);
-      ImGui::Spacing();
-      ImGui::Separator();
-      ImGui::Spacing();
-
       const ImVec2 obsize(content_w * 0.85f, std::floor(fh * 0.07f));
       const bool empty_name = username_buf_[0] == '\0';
       if (empty_name) ImGui::BeginDisabled();
       if (ImGui::Button("SAVE & RESTART", obsize)) {
-        const int sp = (online_port_ > 0 && online_port_ <= 65535) ? online_port_ : 31000;
         rex::cvar::SetFlagByName("ge_username", username_buf_);
-        rex::cvar::SetFlagByName("ge_online_server",
-                                 server_buf_[0] ? server_buf_ : "127.0.0.1");
-        rex::cvar::SetFlagByName("ge_online_port", std::to_string(sp));
-        SetCvarB("ge_online_enable", online_enable_);
         if (callbacks_.persist_config) callbacks_.persist_config();
         if (callbacks_.request_restart) callbacks_.request_restart();
       }
       if (empty_name) ImGui::EndDisabled();
-      ImGui::TextColored(ImColor(kInkDim),
-                         "(the game restarts to apply name, server & port changes)");
+      ImGui::TextColored(ImColor(kInkDim), "(the game restarts to apply the name)");
       break;
     }
     case 4:  // SYSTEM

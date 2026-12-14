@@ -28,6 +28,7 @@
 #include "ge_postfx.h"
 #include "ge_native_shaders.h"
 #include "ge_paths.h"
+#include "ge_plugins.h"
 #include "ge_setup.h"
 
 // Relaunch the current executable as a fresh process (implemented in
@@ -208,11 +209,9 @@ class GeApp : public rex::ReXApp {
   void OnPreSetup(rex::RuntimeConfig& config) override {
     ge::InstallCrashLog();
     ge::StartLanDiagnostics();  // [lan-check] lines: networks + firewall rules
-    // Online Server Play is gone (#22): its relay server was never published,
-    // and with it on LAN matches could not be found. Forced off here, after
-    // ge.toml is loaded, so a copy that had it on gets LAN back; off is the
-    // default, so the next save drops it from ge.toml.
-    rex::cvar::SetFlagByName("ge_online_enable", "false");
+    // Mods (src/ge_plugins.cpp): after ge.toml is loaded, before the game runs,
+    // so a mod's System Link transport is in place before the first socket.
+    ge::plugins::LoadEnabled();
     // gpu_native (the default): run detached ("bring your own renderer") - no GPU
     // plugin, the native backend (src/ge_native_gpu.cpp) draws the guest; false
     // loads the classic Xenos plugin.

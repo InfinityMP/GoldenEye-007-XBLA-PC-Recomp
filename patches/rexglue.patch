@@ -567,20 +567,17 @@ index cf0e3d1..3a13fe9 100644
    std::vector<ControllerState> controllers_;
 diff --git a/include/rex/kernel/xam/ge_online_control.h b/include/rex/kernel/xam/ge_online_control.h
 new file mode 100644
-index 0000000..8af6330
+index 0000000..29d4203
 --- /dev/null
 +++ b/include/rex/kernel/xam/ge_online_control.h
-@@ -0,0 +1,24 @@
-+// GoldenEye recomp - controls for the online multiplayer client (ge_online.cpp).
+@@ -0,0 +1,21 @@
++// GoldenEye recomp - network game state for the game layer. System Link over
++// something other than LAN goes through ge_syslink.h.
 +#pragma once
 +
 +#include <cstdint>
 +
 +namespace rex::kernel::xam {
-+
-+// Drop the connection to the online server so the next online use reconnects
-+// with the current ge_online_server / ge_online_port. Safe when not connected.
-+void GeOnlineReconnect();
 +
 +// True while the game has a network session (system link / LAN or online):
 +// an XSession created with peer networking and not yet deleted, or a session
@@ -593,6 +590,75 @@ index 0000000..8af6330
 +// The IPv4 address (host byte order) this copy uses for LAN play: net_address,
 +// or the adapter picked automatically (a Radmin VPN / Hamachi one first).
 +uint32_t GeLanAddressInUse();
++
++}  // namespace rex::kernel::xam
+diff --git a/include/rex/kernel/xam/ge_syslink.h b/include/rex/kernel/xam/ge_syslink.h
+new file mode 100644
+index 0000000..aed9b4b
+--- /dev/null
++++ b/include/rex/kernel/xam/ge_syslink.h
+@@ -0,0 +1,63 @@
++// System Link transport seam.
++//
++// The title plays System Link over UDP: it finds matches with broadcasts on
++// one port and plays a match with unicast packets to each peer's IPv4, on its
++// own sockets (xam_net.cpp). By default the runtime carries that on host
++// sockets (LAN, see ge_lan.h). A transport set here (a mod, through the game's
++// plugin API) takes it over instead while it reports itself active:
++//
++//   - the title's sends, unicast and broadcast, go to send();
++//   - the title reads what the transport hands to SyslinkDeliver();
++//   - the address the title advertises (XNetGetTitleXnAddr) is title_address().
++//
++// The runtime itself never opens a connection anywhere for this. With no
++// transport set, or one that is not active, System Link is the LAN path,
++// unchanged.
++
++#pragma once
++
++#include <cstdint>
++
++namespace rex::kernel::xam {
++
++struct SyslinkTransport {
++  void* user;
++  // True while the transport carries System Link. Asked on every call, so a
++  // transport can switch on and off between matches (never during one).
++  bool (*active)(void* user);
++  // This copy's address as the title shows it to others (host byte order). 0:
++  // keep the LAN address.
++  uint32_t (*title_address)(void* user);
++  // The title bound / closed a socket on this port.
++  void (*opened)(void* user, uint16_t port);
++  void (*closed)(void* user, uint16_t port);
++  // The title sends `len` bytes from its socket on `port` to `to:to_port`
++  // (host byte order; to == 0xFFFFFFFF is a broadcast). Must not block.
++  void (*send)(void* user, uint32_t to, uint16_t to_port, uint16_t port, const uint8_t* data,
++               uint32_t len);
++  // A System Link session key was registered (the title created or joined a
++  // match) or unregistered (it left one). May be null.
++  void (*session_key)(void* user, bool registered);
++};
++
++// Set the transport (copied), or clear it with nullptr. Not while a match runs.
++void SetSyslinkTransport(const SyslinkTransport* transport);
++
++// Hand the title a packet from `from:from_port` (host byte order) for its
++// socket bound on `port`. Any thread. False when the title has no socket on
++// that port (the packet is dropped) or the packet is too big (over 1500 bytes).
++bool SyslinkDeliver(uint16_t port, uint32_t from, uint16_t from_port, const uint8_t* data,
++                    uint32_t len);
++
++namespace syslink {
++// Runtime side (xam_net.cpp).
++bool Active();
++uint32_t TitleAddress();  // 0 when none
++void Opened(uint32_t socket_handle, uint16_t port);
++void Closed(uint32_t socket_handle);
++void Send(uint32_t socket_handle, uint32_t to, uint16_t to_port, const uint8_t* data,
++          uint32_t len);
++void SessionKey(bool registered);
++}  // namespace syslink
 +
 +}  // namespace rex::kernel::xam
 diff --git a/include/rex/rex_app.h b/include/rex/rex_app.h
@@ -677,6 +743,20 @@ index e81df52..76c32c9 100644
  };
  
  }  // namespace rex::system
+diff --git a/include/rex/system/xsocket.h b/include/rex/system/xsocket.h
+index a1b4443..4a8536d 100644
+--- a/include/rex/system/xsocket.h
++++ b/include/rex/system/xsocket.h
+@@ -126,6 +126,9 @@ class XSocket : public XObject {
+ 
+   // Queue a packet into our internal buffer.
+   bool QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len);
++  // Pop one queued packet without ever reading the host socket: -1 when none
++  // is waiting. A System Link transport (ge_syslink.h) delivers only here.
++  int RecvQueued(uint8_t* buf, uint32_t buf_len, N_XSOCKADDR_IN* from, uint32_t* from_len);
+ 
+  private:
+   XSocket(KernelState* kernel_state, uint64_t native_handle);
 diff --git a/include/rex/ui/imgui_dialog.h b/include/rex/ui/imgui_dialog.h
 index a7ab6b3..703a408 100644
 --- a/include/rex/ui/imgui_dialog.h
@@ -6530,14 +6610,14 @@ index c7c440d..76b9c08 100644
        sdl_pumpevents_queued_ = false;
      });
 diff --git a/src/kernel/CMakeLists.txt b/src/kernel/CMakeLists.txt
-index 984b97d..146daaf 100644
+index 984b97d..2a5acb8 100644
 --- a/src/kernel/CMakeLists.txt
 +++ b/src/kernel/CMakeLists.txt
 @@ -14,6 +14,8 @@ set(REXKERNEL_SOURCES
      xam/xam_locale.cpp
      xam/xam_msg.cpp
      xam/xam_net.cpp
-+    xam/ge_online.cpp
++    xam/ge_syslink.cpp
 +    xam/ge_lan.cpp
      xam/xam_notify.cpp
      xam/xam_nui.cpp
@@ -7050,531 +7130,125 @@ index 0000000..4859973
 +std::string FormatAddress(uint32_t host_order);
 +
 +}  // namespace rex::kernel::xam::lan
-diff --git a/src/kernel/xam/ge_online.cpp b/src/kernel/xam/ge_online.cpp
+diff --git a/src/kernel/xam/ge_syslink.cpp b/src/kernel/xam/ge_syslink.cpp
 new file mode 100644
-index 0000000..15659aa
+index 0000000..4950cbd
 --- /dev/null
-+++ b/src/kernel/xam/ge_online.cpp
-@@ -0,0 +1,344 @@
-+// GoldenEye recomp — online multiplayer client. See ge_online.h.
++++ b/src/kernel/xam/ge_syslink.cpp
+@@ -0,0 +1,113 @@
++// System Link transport seam (include/rex/kernel/xam/ge_syslink.h).
 +
-+#include "ge_online.h"
++#include <rex/kernel/xam/ge_syslink.h>
 +
-+#include <rex/kernel/xam/ge_online_control.h>
-+#include "ge_online_protocol.h"
-+
-+#include <rex/platform.h>  // REX_PLATFORM_WIN32
-+#include <rex/cvar.h>
-+#include <rex/logging.h>
-+#include <rex/system/xsocket.h>
-+
-+#include <chrono>
-+#include <cstdlib>
-+#include <cstring>
-+#include <string>
-+
-+#if REX_PLATFORM_WIN32
-+#include <winsock2.h>
-+#include <ws2tcpip.h>
-+#endif
-+
-+REXCVAR_DEFINE_BOOL(ge_online_enable, false, "Online",
-+                    "Route GoldenEye System Link multiplayer through the matchmaker/relay "
-+                    "(online play). Off = normal behaviour.")
-+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-+
-+REXCVAR_DEFINE_STRING(ge_online_server, "127.0.0.1", "Online",
-+                      "Matchmaker/relay server address: an IP or hostname (e.g. your public "
-+                      "server). 127.0.0.1 = localhost.");
-+
-+REXCVAR_DEFINE_INT32(ge_online_port, rex::kernel::xam::geonline::kServerPort, "Online",
-+                     "Matchmaker/relay server UDP port (default 31000). Must match the port the "
-+                     "host started the server with. A 'host:port' typed into ge_online_server "
-+                     "overrides this.");
-+
-+namespace rex::kernel::xam {
-+
-+using namespace geonline;
-+
-+OnlineClient& OnlineClient::Get() {
-+  static OnlineClient instance;
-+  return instance;
-+}
-+
-+bool OnlineClient::Enabled() { return REXCVAR_GET(ge_online_enable); }
-+
-+OnlineClient::~OnlineClient() { Shutdown(); }
-+
-+uint32_t OnlineClient::virtual_ip() {
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  return virtual_ip_;
-+}
-+
-+static void FillHeader(MsgHeader& h, MsgType type) {
-+  h.magic = kMagic;
-+  h.version = kProtocolVersion;
-+  h.type = static_cast<uint8_t>(type);
-+}
-+
-+void OnlineClient::EnsureStarted() {
-+#if REX_PLATFORM_WIN32
-+  {
-+    std::lock_guard<std::mutex> lock(mutex_);
-+    if (started_) {
-+      return;
-+    }
-+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-+    if (s == INVALID_SOCKET) {
-+      REXLOG_ERROR("[ge-online] control socket() failed: {}", WSAGetLastError());
-+      return;
-+    }
-+    sockaddr_in srv{};
-+    srv.sin_family = AF_INET;
-+    srv.sin_port = htons(kServerPort);
-+    srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-+    // Resolve the configured server. Accepts "host" or "host:port" (an IP or
-+    // hostname; e.g. a playit.gg tunnel "xxxx.ply.gg:2721"). Default 127.0.0.1
-+    // and port kServerPort (31000) for localhost play.
-+    {
-+      std::string host = REXCVAR_GET(ge_online_server);
-+      int cfg_port = REXCVAR_GET(ge_online_port);
-+      uint16_t port = (cfg_port > 0 && cfg_port < 65536) ? static_cast<uint16_t>(cfg_port)
-+                                                         : static_cast<uint16_t>(kServerPort);
-+      auto colon = host.rfind(':');
-+      if (colon != std::string::npos) {
-+        int p = std::atoi(host.c_str() + colon + 1);
-+        if (p > 0 && p < 65536) {
-+          port = static_cast<uint16_t>(p);
-+        }
-+        host = host.substr(0, colon);
-+      }
-+      srv.sin_port = htons(port);
-+      if (!host.empty()) {
-+        addrinfo hints{};
-+        hints.ai_family = AF_INET;
-+        hints.ai_socktype = SOCK_DGRAM;
-+        addrinfo* res = nullptr;
-+        if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
-+          srv.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
-+          freeaddrinfo(res);
-+        } else {
-+          REXLOG_ERROR("[ge-online] could not resolve server '{}', using loopback", host);
-+        }
-+      }
-+      REXLOG_INFO("[ge-online] server {}:{}", host, port);
-+    }
-+    if (connect(s, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == SOCKET_ERROR) {
-+      REXLOG_ERROR("[ge-online] control connect() failed: {}", WSAGetLastError());
-+      closesocket(s);
-+      return;
-+    }
-+    control_sock_ = static_cast<uintptr_t>(s);
-+    session_id_ = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
-+                  (GetTickCount64() & 0xFFFFFFFFull) ^ 0x474531234ull;
-+    started_ = true;
-+    run_ = true;
-+  }
-+  recv_thread_ = std::thread([this] { RecvLoop(); });
-+  heartbeat_thread_ = std::thread([this] { HeartbeatLoop(); });
-+  {
-+    // Request a virtual ip right away (don't wait for the first ~5s heartbeat) so
-+    // XNetGetTitleXnAddr can hand the title its real vip before it builds its
-+    // advertised session XNADDR.
-+    std::lock_guard<std::mutex> lock(mutex_);
-+    SendRegister(hosting_);
-+  }
-+  REXLOG_INFO("[ge-online] client started, session={:016X}", session_id_);
-+#endif
-+}
-+
-+void OnlineClient::Shutdown() {
-+#if REX_PLATFORM_WIN32
-+  run_ = false;
-+  {
-+    std::lock_guard<std::mutex> lock(mutex_);
-+    if (control_sock_ != ~uintptr_t(0)) {
-+      closesocket(static_cast<SOCKET>(control_sock_));  // unblocks RecvLoop
-+      control_sock_ = ~uintptr_t(0);
-+    }
-+    started_ = false;
-+  }
-+  if (recv_thread_.joinable()) recv_thread_.join();
-+  if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
-+#endif
-+}
-+
-+bool OnlineClient::SendRaw(const void* data, int len) {
-+#if REX_PLATFORM_WIN32
-+  if (control_sock_ == ~uintptr_t(0)) {
-+    return false;
-+  }
-+  return send(static_cast<SOCKET>(control_sock_), reinterpret_cast<const char*>(data), len, 0) ==
-+         len;
-+#else
-+  return false;
-+#endif
-+}
-+
-+void OnlineClient::SendRegister(bool is_host) {
-+  RegisterMsg msg{};
-+  FillHeader(msg.hdr, MsgType::kRegister);
-+  msg.session.session_id = session_id_;
-+  msg.session.virtual_ip = virtual_ip_;
-+  msg.session.host_port = game_port_;
-+  msg.session.gamemode = host_gamemode_;
-+  msg.session.map = host_map_;
-+  msg.session.max_players = host_max_;
-+  msg.session.cur_players = host_cur_;
-+  msg.session.is_host = is_host ? 1 : 0;
-+  std::strncpy(msg.session.name, host_name_[0] ? host_name_ : "GoldenEye",
-+               sizeof(msg.session.name) - 1);
-+  SendRaw(&msg, sizeof(msg));
-+}
-+
-+void OnlineClient::OnBind(rex::system::XSocket* match_socket, uint16_t port) {
-+  EnsureStarted();
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  sockets_by_port_[port] = match_socket;
-+  game_port_ = port;  // last bound; advertised as the host port
-+  SendRegister(hosting_);
-+  REXLOG_INFO("[ge-online] peer registered (port {})", port);
-+}
-+
-+void OnlineClient::OnCloseSocket(rex::system::XSocket* socket) {
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  for (auto it = sockets_by_port_.begin(); it != sockets_by_port_.end();) {
-+    if (it->second == socket) {
-+      it = sockets_by_port_.erase(it);
-+    } else {
-+      ++it;
-+    }
-+  }
-+}
-+
-+void OnlineClient::RegisterHost(uint32_t gamemode, uint32_t map, uint8_t max_players,
-+                                uint8_t cur_players, const char* name) {
-+  EnsureStarted();
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  hosting_ = true;
-+  host_gamemode_ = gamemode;
-+  host_map_ = map;
-+  host_max_ = max_players;
-+  host_cur_ = cur_players;
-+  std::strncpy(host_name_, name ? name : "GoldenEye", sizeof(host_name_) - 1);
-+  SendRegister(true);
-+  REXLOG_INFO("[ge-online] REGISTER host port={} mode={} {}/{}", game_port_, gamemode, cur_players,
-+              max_players);
-+}
-+
-+void OnlineClient::Unregister() {
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  if (control_sock_ == ~uintptr_t(0)) {
-+    return;
-+  }
-+  RegisterMsg msg{};
-+  FillHeader(msg.hdr, MsgType::kUnregister);
-+  msg.session.session_id = session_id_;
-+  SendRaw(&msg, sizeof(msg));
-+  hosting_ = false;
-+}
-+
-+void OnlineClient::SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* data, uint16_t len) {
-+#if REX_PLATFORM_WIN32
-+  if (len > kMaxInner) {
-+    len = kMaxInner;
-+  }
-+  std::lock_guard<std::mutex> lock(mutex_);
-+  if (control_sock_ == ~uintptr_t(0)) {
-+    return;
-+  }
-+  uint8_t buf[sizeof(RelayMsg) + kMaxInner];
-+  auto* rm = reinterpret_cast<RelayMsg*>(buf);
-+  FillHeader(rm->hdr, MsgType::kRelay);
-+  rm->addr = dest_vip;  // 0 = broadcast
-+  rm->src_port = port;  // unified deliver-to + source port
-+  rm->inner_len = len;
-+  std::memcpy(buf + sizeof(RelayMsg), data, len);
-+  SendRaw(buf, static_cast<int>(sizeof(RelayMsg) + len));
-+#endif
-+}
-+
-+void OnlineClient::RecvLoop() {
-+#if REX_PLATFORM_WIN32
-+  uint8_t buf[sizeof(RelayMsg) + kMaxInner + 64];
-+  while (run_) {
-+    SOCKET s;
-+    {
-+      std::lock_guard<std::mutex> lock(mutex_);
-+      if (control_sock_ == ~uintptr_t(0)) {
-+        break;
-+      }
-+      s = static_cast<SOCKET>(control_sock_);
-+    }
-+    int n = recv(s, reinterpret_cast<char*>(buf), sizeof(buf), 0);
-+    if (n < static_cast<int>(sizeof(MsgHeader))) {
-+      if (n <= 0 && !run_) {
-+        break;
-+      }
-+      continue;
-+    }
-+    auto* hdr = reinterpret_cast<MsgHeader*>(buf);
-+    if (hdr->magic != kMagic || hdr->version != kProtocolVersion) {
-+      continue;
-+    }
-+    switch (static_cast<MsgType>(hdr->type)) {
-+      case MsgType::kRegisterAck: {
-+        if (n >= static_cast<int>(sizeof(RegisterMsg))) {
-+          auto* m = reinterpret_cast<RegisterMsg*>(buf);
-+          std::lock_guard<std::mutex> lock(mutex_);
-+          if (virtual_ip_ == 0) {
-+            virtual_ip_ = m->session.virtual_ip;
-+            REXLOG_INFO("[ge-online] assigned virtual ip {}.{}.{}.{}", (virtual_ip_ >> 24) & 0xFF,
-+                        (virtual_ip_ >> 16) & 0xFF, (virtual_ip_ >> 8) & 0xFF, virtual_ip_ & 0xFF);
-+          }
-+        }
-+        break;
-+      }
-+      case MsgType::kRelayDeliver: {
-+        if (n >= static_cast<int>(sizeof(RelayMsg))) {
-+          auto* rm = reinterpret_cast<RelayMsg*>(buf);
-+          uint16_t inner_len = rm->inner_len;
-+          if (inner_len > kMaxInner ||
-+              n < static_cast<int>(sizeof(RelayMsg)) + inner_len) {
-+            break;
-+          }
-+          rex::system::XSocket* sock = nullptr;
-+          {
-+            std::lock_guard<std::mutex> lock(mutex_);
-+            auto it = sockets_by_port_.find(rm->src_port);
-+            if (it != sockets_by_port_.end()) {
-+              sock = it->second;
-+            }
-+          }
-+          if (sock) {
-+            // Queue the inner packet onto the matching socket so WSARecvFrom
-+            // returns it with the sender's virtual ip as the source address.
-+            sock->QueuePacket(rm->addr, rm->src_port, buf + sizeof(RelayMsg), inner_len);
-+          }
-+        }
-+        break;
-+      }
-+      default:
-+        break;
-+    }
-+  }
-+#endif
-+}
-+
-+void OnlineClient::HeartbeatLoop() {
-+#if REX_PLATFORM_WIN32
-+  while (run_) {
-+    for (int i = 0; i < 50 && run_; ++i) {
-+      std::this_thread::sleep_for(std::chrono::milliseconds(100));  // ~5s
-+    }
-+    if (!run_) {
-+      break;
-+    }
-+    std::lock_guard<std::mutex> lock(mutex_);
-+    if (control_sock_ != ~uintptr_t(0)) {
-+      RegisterMsg msg{};
-+      FillHeader(msg.hdr, MsgType::kHeartbeat);
-+      msg.session.session_id = session_id_;
-+      msg.session.virtual_ip = virtual_ip_;
-+      msg.session.host_port = game_port_;
-+      msg.session.gamemode = host_gamemode_;
-+      msg.session.map = host_map_;
-+      msg.session.max_players = host_max_;
-+      msg.session.cur_players = host_cur_;
-+      msg.session.is_host = hosting_ ? 1 : 0;
-+      std::strncpy(msg.session.name, host_name_[0] ? host_name_ : "GoldenEye",
-+                   sizeof(msg.session.name) - 1);
-+      SendRaw(&msg, sizeof(msg));
-+    }
-+  }
-+#endif
-+}
-+
-+void GeOnlineReconnect() {
-+  OnlineClient::Get().Shutdown();
-+  REXLOG_INFO("[ge-online] settings changed; reconnecting on next use");
-+}
-+
-+}  // namespace rex::kernel::xam
-diff --git a/src/kernel/xam/ge_online.h b/src/kernel/xam/ge_online.h
-new file mode 100644
-index 0000000..ac3bcdb
---- /dev/null
-+++ b/src/kernel/xam/ge_online.h
-@@ -0,0 +1,81 @@
-+// GoldenEye recomp — online multiplayer client.
-+//
-+// Bridges the game's emulated XNet (xam_net.cpp) to the localhost matchmaker +
-+// relay. The game does LAN-broadcast discovery on port 1001; we route those
-+// broadcasts (and the unicast replies) through the server so they cross
-+// processes/machines, and deliver them into the match socket's packet queue.
-+// Each instance gets a server-assigned VIRTUAL IP used as its peer identity.
-+//
-+// Gated entirely by the `ge_online_enable` cvar.
-+
-+#pragma once
-+
-+#include <cstdint>
 +#include <mutex>
-+#include <thread>
++#include <optional>
 +#include <unordered_map>
 +
-+namespace rex::system {
-+class XSocket;
-+}
++#include <rex/logging.h>
++#include <rex/system/kernel_state.h>
++#include <rex/system/xsocket.h>
 +
 +namespace rex::kernel::xam {
++namespace {
 +
-+class OnlineClient {
-+ public:
-+  static OnlineClient& Get();
-+  static bool Enabled();
++std::mutex g_mutex;
++std::optional<SyslinkTransport> g_transport;
++std::unordered_map<uint16_t, uint32_t> g_socket_by_port;  // title's bound port -> socket handle
 +
-+  void EnsureStarted();
-+  void Shutdown();
++std::optional<SyslinkTransport> Current() {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  return g_transport;
++}
 +
-+  // From bind(): register this instance as a peer (assigns a virtual ip) and
-+  // remember the match socket so relayed packets can be queued onto it.
-+  void OnBind(rex::system::XSocket* match_socket, uint16_t port);
-+  void OnCloseSocket(rex::system::XSocket* socket);
++}  // namespace
 +
-+  // Host advertises a session (from XNetQosListen).
-+  void RegisterHost(uint32_t gamemode, uint32_t map, uint8_t max_players, uint8_t cur_players,
-+                    const char* name);
-+  void Unregister();
++void SetSyslinkTransport(const SyslinkTransport* transport) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  if (transport) {
++    g_transport = *transport;
++    REXLOG_INFO("[syslink] a System Link transport is set");
++  } else if (g_transport) {
++    g_transport.reset();
++    REXLOG_INFO("[syslink] System Link transport cleared: LAN");
++  }
++}
 +
-+  // This instance's assigned virtual ip (host order); 0 until the server acks.
-+  uint32_t virtual_ip();
++bool SyslinkDeliver(uint16_t port, uint32_t from, uint16_t from_port, const uint8_t* data,
++                    uint32_t len) {
++  if (!data || len > 1500) return false;
++  uint32_t handle = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    auto it = g_socket_by_port.find(port);
++    if (it == g_socket_by_port.end()) return false;
++    handle = it->second;
++  }
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<rex::system::XSocket>(handle);
++  if (!socket) return false;
++  return socket->QueuePacket(from, from_port, data, len);
++}
 +
-+  // Relay a game packet sent from a socket bound to `port`. dest_vip == 0 =>
-+  // broadcast to all peers. Delivered to the peer's socket on the same port.
-+  void SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* data, uint16_t len);
++namespace syslink {
 +
-+ private:
-+  OnlineClient() = default;
-+  ~OnlineClient();
++bool Active() {
++  auto t = Current();
++  return t && t->active && t->active(t->user);
++}
 +
-+  void RecvLoop();
-+  void HeartbeatLoop();
-+  void SendRegister(bool is_host);
-+  bool SendRaw(const void* data, int len);
++uint32_t TitleAddress() {
++  auto t = Current();
++  return (t && t->active && t->active(t->user) && t->title_address) ? t->title_address(t->user)
++                                                                    : 0;
++}
 +
-+  std::mutex mutex_;
-+  uintptr_t control_sock_ = ~uintptr_t(0);
-+  bool started_ = false;
-+  uint64_t session_id_ = 0;
-+  uint32_t virtual_ip_ = 0;
-+  uint16_t game_port_ = 0;
++void Opened(uint32_t socket_handle, uint16_t port) {
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    g_socket_by_port[port] = socket_handle;
++  }
++  auto t = Current();
++  if (t && t->opened) t->opened(t->user, port);
++}
 +
-+  bool hosting_ = false;
-+  uint32_t host_gamemode_ = 0;
-+  uint32_t host_map_ = 0;
-+  uint8_t host_max_ = 4;
-+  uint8_t host_cur_ = 1;
-+  char host_name_[32] = {};
++void Closed(uint32_t socket_handle) {
++  std::optional<uint16_t> port;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    for (auto it = g_socket_by_port.begin(); it != g_socket_by_port.end(); ++it) {
++      if (it->second == socket_handle) {
++        port = it->first;
++        g_socket_by_port.erase(it);
++        break;
++      }
++    }
++  }
++  auto t = Current();
++  if (port && t && t->closed) t->closed(t->user, *port);
++}
 +
-+  // All match sockets, keyed by bound port (1001 = discovery UDP, 1000 = game
-+  // VDP). Relayed packets are queued onto the socket matching the dest port.
-+  std::unordered_map<uint16_t, rex::system::XSocket*> sockets_by_port_;
++void Send(uint32_t socket_handle, uint32_t to, uint16_t to_port, const uint8_t* data,
++          uint32_t len) {
++  uint16_t port = 0;
++  {
++    std::lock_guard<std::mutex> lock(g_mutex);
++    for (const auto& [p, h] : g_socket_by_port) {
++      if (h == socket_handle) {
++        port = p;
++        break;
++      }
++    }
++  }
++  auto t = Current();
++  if (t && t->send) t->send(t->user, to, to_port, port, data, len);
++}
 +
-+  std::thread recv_thread_;
-+  std::thread heartbeat_thread_;
-+  volatile bool run_ = false;
-+};
++void SessionKey(bool registered) {
++  auto t = Current();
++  if (t && t->session_key) t->session_key(t->user, registered);
++}
 +
++}  // namespace syslink
 +}  // namespace rex::kernel::xam
-diff --git a/src/kernel/xam/ge_online_protocol.h b/src/kernel/xam/ge_online_protocol.h
-new file mode 100644
-index 0000000..947905c
---- /dev/null
-+++ b/src/kernel/xam/ge_online_protocol.h
-@@ -0,0 +1,82 @@
-+// GoldenEye recomp — online multiplayer wire protocol (CLIENT copy).
-+//
-+// MUST stay byte-identical to the server's copy at
-+// C:\Users\jonat\Desktop\GoldeneyeServer\src\ge_net_protocol.h. Plain UDP,
-+// little-endian, packed structs.
-+//
-+// Two jobs: (1) session DIRECTORY (hosts register, clients query), (2) packet
-+// RELAY so emulated LAN broadcast/unicast crosses processes/machines. Each
-+// instance gets a server-assigned VIRTUAL IP used as its peer identity.
-+
-+#pragma once
-+#include <cstdint>
-+
-+namespace rex::kernel::xam::geonline {
-+
-+constexpr uint32_t kMagic = 0x32304547;  // "GE02" (bumped: protocol w/ relay)
-+constexpr uint16_t kServerPort = 31000;
-+constexpr uint32_t kProtocolVersion = 2;
-+constexpr uint32_t kSessionTimeoutSec = 15;
-+
-+enum class MsgType : uint8_t {
-+  kRegister = 1,     // peer -> server: announce/refresh (host session OR just a peer)
-+  kUnregister = 2,
-+  kHeartbeat = 3,
-+  kQuery = 4,        // client -> server: list advertised host sessions
-+  kList = 5,         // server -> client
-+  kRegisterAck = 6,  // server -> peer: assigns virtual_ip (in session.virtual_ip)
-+  kRelay = 7,        // peer -> server: relay an inner game packet
-+  kRelayDeliver = 8, // server -> peer: a relayed inner game packet
-+};
-+
-+#pragma pack(push, 1)
-+
-+struct MsgHeader {
-+  uint32_t magic;
-+  uint32_t version;
-+  uint8_t type;
-+};
-+
-+struct SessionInfo {
-+  uint64_t session_id;
-+  uint32_t virtual_ip;  // server-assigned peer identity (host order); 0 until acked
-+  uint32_t host_ip;     // real source IP (network order); server fills it
-+  uint16_t host_port;   // host's game UDP port (nominal)
-+  uint32_t gamemode;
-+  uint32_t map;
-+  uint8_t max_players;
-+  uint8_t cur_players;
-+  uint8_t is_host;  // 1 = advertised host session, 0 = plain peer
-+  char name[32];
-+};
-+
-+struct RegisterMsg {
-+  MsgHeader hdr;
-+  SessionInfo session;
-+};
-+
-+struct QueryMsg {
-+  MsgHeader hdr;
-+};
-+
-+struct ListMsg {
-+  MsgHeader hdr;
-+  uint16_t count;
-+  // SessionInfo entries[count] follow.
-+};
-+
-+// Relay: kRelay (peer->server) sets addr = destination virtual IP (0 = broadcast
-+// to all other peers). kRelayDeliver (server->peer) sets addr = SOURCE virtual
-+// IP. inner_len bytes of opaque game data follow the header.
-+struct RelayMsg {
-+  MsgHeader hdr;
-+  uint32_t addr;        // dest vip (kRelay) or src vip (kRelayDeliver), host order
-+  uint16_t src_port;    // sender's nominal game port
-+  uint16_t inner_len;
-+  // uint8_t inner[inner_len] follows.
-+};
-+constexpr uint16_t kMaxInner = 1408;
-+
-+#pragma pack(pop)
-+
-+}  // namespace rex::kernel::xam::geonline
 diff --git a/src/kernel/xam/xam_content.cpp b/src/kernel/xam/xam_content.cpp
 index 1fb1e16..86c4353 100644
 --- a/src/kernel/xam/xam_content.cpp
@@ -7640,10 +7314,10 @@ index 1fb1e16..86c4353 100644
      // This may have just been a size query.
      if (buffer_ptr) {
 diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
-index 58e36a4..2b34c3e 100644
+index 58e36a4..5d4818d 100644
 --- a/src/kernel/xam/xam_net.cpp
 +++ b/src/kernel/xam/xam_net.cpp
-@@ -12,13 +12,20 @@
+@@ -12,13 +12,21 @@
  // Disable warnings about unused parameters for kernel functions
  #pragma GCC diagnostic ignored "-Wunused-parameter"
  
@@ -7661,10 +7335,11 @@ index 58e36a4..2b34c3e 100644
  
  #include <rex/chrono/clock.h>
 +#include <rex/kernel/xam/ge_online_control.h>
++#include <rex/kernel/xam/ge_syslink.h>
  #include <rex/kernel/xam/module.h>
  #include <rex/kernel/xam/private.h>
  #include <rex/kernel/xboxkrnl/error.h>
-@@ -33,6 +40,80 @@
+@@ -33,6 +41,79 @@
  #include <rex/system/xthread.h>
  #include <rex/system/xtypes.h>
  
@@ -7740,12 +7415,11 @@ index 58e36a4..2b34c3e 100644
 +void NoteLanReceive(uint32_t socket, uint32_t from, uint16_t port, int bytes);
 +void NoteLanSend(uint32_t to, uint16_t port);
 +}  // namespace
-+#include "ge_online.h"
 +
  #if REX_PLATFORM_WIN32
  // NOTE: must be included last as it expects windows.h to already be included.
  #define _WINSOCK_DEPRECATED_NO_WARNINGS  // inet_addr
-@@ -295,22 +376,122 @@ u32 NetDll_WSAGetLastError_entry() {
+@@ -295,22 +376,103 @@ u32 NetDll_WSAGetLastError_entry() {
    return XThread::GetLastError();
  }
  
@@ -7766,44 +7440,21 @@ index 58e36a4..2b34c3e 100644
 +                             ppc_ptr_t<XSOCKADDR_IN> from_addr, mapped_u32 fromlen_ptr,
 +                             ppc_ptr_t<XWSAOVERLAPPED> overlapped_ptr) {
 +
-+  // Online: pull a relayed packet from the socket's queue (filled by the relay
-+  // thread). Reports the sender's virtual ip as the source.
-+  if (OnlineClient::Enabled() && buffer_count > 0) {
-+    auto sock = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket);
-+    if (sock) {
-+      XWSABUF b0 = buffers_ptr[0];
-+      uint8_t* dst = REX_KERNEL_MEMORY()->TranslateVirtual<uint8_t*>(b0.buf_ptr);
-+      N_XSOCKADDR_IN from{};
-+      uint32_t fromlen = sizeof(from);
-+      int ret = sock->RecvFrom(dst, b0.len, 0, &from, &fromlen);
-+      if (ret >= 0) {
-+        if (num_bytes_recv) *num_bytes_recv = ret;
-+        if (from_addr) {
-+          from_addr->sin_family = 2;
-+          from_addr->sin_addr = from.sin_addr;
-+          from_addr->sin_port = from.sin_port;
-+        }
-+        return 0;
-+      }
-+      XThread::SetLastError(0x2733);  // WSAEWOULDBLOCK
-+      return -1;
-+    }
-   }
- 
--  // we're not going to be receiving packets any time soon
--  // return error so we don't wait on that - Cancerous
-+  // LAN / System Link: a real non-blocking receive on the OS socket.
++  // System Link: a non-blocking receive. On LAN from the OS socket; with a
++  // transport (ge_syslink.h) only what it delivered to the socket's queue.
 +  if (buffer_count > 0) {
 +    auto sock = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket);
 +    if (!sock) {
 +      XThread::SetLastError(0x2736);  // WSAENOTSOCK
 +      return -1;
 +    }
++    const bool via_transport = syslink::Active();
 +    XWSABUF b0 = buffers_ptr[0];
 +    uint8_t* dst = REX_KERNEL_MEMORY()->TranslateVirtual<uint8_t*>(b0.buf_ptr);
 +    N_XSOCKADDR_IN from{};
 +    uint32_t fromlen = sizeof(sockaddr_in);
-+    int ret = sock->RecvFrom(dst, b0.len, 0, &from, &fromlen);
++    int ret = via_transport ? sock->RecvQueued(dst, b0.len, &from, &fromlen)
++                            : sock->RecvFrom(dst, b0.len, 0, &from, &fromlen);
 +    if (ret >= 0) {
 +      if (REXCVAR_GET(net_log_packets)) {
 +        REXLOG_INFO("[lan] recv {} bytes from {}:{} on socket {:08X} first {:02X}{:02X}{:02X}{:02X}", ret,
@@ -7811,7 +7462,7 @@ index 58e36a4..2b34c3e 100644
 +                    ret > 0 ? dst[0] : 0, ret > 1 ? dst[1] : 0, ret > 2 ? dst[2] : 0,
 +                    ret > 3 ? dst[3] : 0);
 +      }
-+      NoteLanReceive(socket, uint32_t(from.sin_addr), uint16_t(from.sin_port), ret);
++      if (!via_transport) NoteLanReceive(socket, uint32_t(from.sin_addr), uint16_t(from.sin_port), ret);
 +      if (num_bytes_recv) *num_bytes_recv = ret;
 +      if (flags_ptr) *flags_ptr = 0;
 +      if (from_addr) {
@@ -7851,7 +7502,7 @@ index 58e36a4..2b34c3e 100644
 +            std::lock_guard<std::mutex> peers_lock(g_lan_peers.mutex);
 +            heard_any = !g_lan_peers.heard.empty();
 +          }
-+          if (!heard_any) {
++          if (!heard_any && !via_transport) {
 +            REXLOG_WARN(
 +                "[lan] 30 s of LAN broadcasts and nothing has come from another PC yet. Check "
 +                "that both PCs run the same version on the same network (or virtual LAN) and "
@@ -7859,7 +7510,9 @@ index 58e36a4..2b34c3e 100644
 +          }
 +        }
 +      }
-+      if (!repeat.empty()) {
++      if (!repeat.empty() && via_transport) {
++        syslink::Send(socket, 0xFFFFFFFFu, port, repeat.data(), uint32_t(repeat.size()));
++      } else if (!repeat.empty()) {
 +        for (uint32_t target : lan::BroadcastTargets()) {
 +          N_XSOCKADDR_IN to{};
 +          to.sin_family = 2;
@@ -7871,38 +7524,24 @@ index 58e36a4..2b34c3e 100644
 +      }
 +    }
 +#if REX_PLATFORM_WIN32
-+    XThread::SetLastError(WSAGetLastError());
++    XThread::SetLastError(via_transport ? 0x2733 : WSAGetLastError());
 +#else
 +    XThread::SetLastError(0x2733);  // WSAEWOULDBLOCK
 +#endif
 +    return -1;
-+  }
+   }
+-
+-  // we're not going to be receiving packets any time soon
+-  // return error so we don't wait on that - Cancerous
    return -1;
  }
  
-@@ -346,7 +527,86 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+@@ -346,7 +508,73 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
    }
  
    N_XSOCKADDR_IN native_to(to_ptr);
 -  socket->SendTo(combined_buffer_mem.data(), combined_buffer_size, flags, &native_to, to_len);
-+  if (OnlineClient::Enabled()) {
-+    uint32_t dest_ip = native_to.sin_addr;  // host order
-+    uint16_t dest_port = native_to.sin_port;
-+    if (dest_ip == 0xFFFFFFFFu) {
-+      // LAN broadcast discovery -> relay to all peers.
-+      OnlineClient::Get().SendRelay(0, dest_port, combined_buffer_mem.data(),
-+                                    static_cast<uint16_t>(combined_buffer_size));
-+      if (num_bytes_sent) *num_bytes_sent = combined_buffer_size;
-+      return 0;
-+    }
-+    if ((dest_ip & 0xFF000000u) == 0x0A000000u) {
-+      // Unicast to a peer's virtual ip -> relay to that peer.
-+      OnlineClient::Get().SendRelay(dest_ip, dest_port, combined_buffer_mem.data(),
-+                                    static_cast<uint16_t>(combined_buffer_size));
-+      if (num_bytes_sent) *num_bytes_sent = combined_buffer_size;
-+      return 0;
-+    }
-+  }
++  const bool via_transport = syslink::Active();
 +  if (REXCVAR_GET(net_log_packets)) {
 +    const uint8_t* d = combined_buffer_mem.data();
 +    REXLOG_INFO("[lan] send {} bytes to {}:{} on socket {:08X} first {:02X}{:02X}{:02X}{:02X}",
@@ -7938,7 +7577,11 @@ index 58e36a4..2b34c3e 100644
 +      EndLanSearchLocked("joining " + lan::FormatAddress(native_to.sin_addr));
 +    }
 +  }
-+  if (uint32_t(native_to.sin_addr) == 0xFFFFFFFFu) {
++  if (via_transport) {
++    // A System Link transport (ge_syslink.h) carries it, broadcast or not.
++    syslink::Send(socket_handle, uint32_t(native_to.sin_addr), uint16_t(native_to.sin_port),
++                  combined_buffer_mem.data(), combined_buffer_size);
++  } else if (uint32_t(native_to.sin_addr) == 0xFFFFFFFFu) {
 +    // System Link search: send the broadcast everywhere another copy may be
 +    // listening (see lan::BroadcastTargets).
 +    for (uint32_t target : lan::BroadcastTargets()) {
@@ -7968,7 +7611,7 @@ index 58e36a4..2b34c3e 100644
  
    // TODO: Instantly complete overlapped
  
-@@ -377,7 +637,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
+@@ -377,7 +605,7 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
  }
  
  u32 NetDll_WSACreateEvent_entry() {
@@ -7977,36 +7620,23 @@ index 58e36a4..2b34c3e 100644
    ev->Initialize(true, false);
    return ev->handle();
  }
-@@ -436,9 +696,25 @@ struct XnAddrStatus {
+@@ -436,9 +664,12 @@ struct XnAddrStatus {
  };
  
  u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
 -  // Just return a loopback address atm.
 -  addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
 -  addr_ptr->inaOnline.s_addr = 0;
-+  uint32_t my_ip = lan::LocalAddress();
-+  if (OnlineClient::Enabled()) {
-+    auto& oc = OnlineClient::Get();
-+    oc.EnsureStarted();
-+    uint32_t vip = oc.virtual_ip();
-+    // The matchmaker assigns the vip asynchronously; block briefly so the title's
-+    // advertised session XNADDR carries the real vip (10.0.0.x) instead of
-+    // loopback -- otherwise peers resolve us to 127.0.0.1 and the join handshake
-+    // never reaches us. On localhost the ack arrives in well under 50ms.
-+    for (int i = 0; i < 200 && vip == 0; ++i) {
-+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-+      vip = oc.virtual_ip();
-+    }
-+    if (vip != 0) {
-+      my_ip = vip;  // this instance's server-assigned virtual ip = its identity
-+    }
-+  }
++  // With a System Link transport, the address it gave this copy (the one the
++  // others reach it by); otherwise the LAN address.
++  uint32_t my_ip = syslink::TitleAddress();
++  if (my_ip == 0) my_ip = lan::LocalAddress();
 +  addr_ptr->ina.s_addr = htonl(my_ip);
 +  addr_ptr->inaOnline.s_addr = htonl(my_ip);
    addr_ptr->wPortOnline = 0;
  
    // TODO(gibbed): A proper mac address.
-@@ -453,6 +729,9 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+@@ -453,6 +684,9 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
    // "Mac address is a poor solution because you can't have multiple connections
    // from the same system"
    std::memset(addr_ptr->abEnet, 0xCC, 6);
@@ -8016,7 +7646,7 @@ index 58e36a4..2b34c3e 100644
  
    std::memset(addr_ptr->abOnline, 0, 20);
  
-@@ -473,28 +752,55 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
+@@ -473,28 +707,55 @@ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, m
  
  void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
                                       u32 string_size) {
@@ -8080,7 +7710,7 @@ index 58e36a4..2b34c3e 100644
  
  // https://github.com/ILOVEPIE/Cxbx-Reloaded/blob/master/src/CxbxKrnl/EmuXOnline.h#L39
  struct XEthernetStatus {
-@@ -534,6 +840,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
+@@ -534,6 +795,8 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
  }
  
  u32 NetDll_XNetQosServiceLookup_entry(u32 caller, u32 flags, u32 event_handle, mapped_u32 pqos) {
@@ -8089,23 +7719,18 @@ index 58e36a4..2b34c3e 100644
    // Set pqos as some games will try accessing it despite non-successful result
    if (pqos) {
      auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNQOS));
-@@ -559,7 +867,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
+@@ -559,7 +822,9 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
  
  u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
                                 u32 flags) {
 -  return X_ERROR_FUNCTION_FAILED;
-+  // Online: a host advertising its session. Register it with the matchmaker so
-+  // searchers can find it. (Gamemode/map/player counts are placeholders for now;
-+  // pulled from the real XSession state in a later pass.)
-+  if (OnlineClient::Enabled()) {
-+    OnlineClient::Get().RegisterHost(0, 0, 4, 1, "GoldenEye");
-+    return 0;  // success, so the game proceeds as if advertising
-+  }
-+  return 0;  // LAN: games are found by the title's own broadcast
++  // Games are found by the title's own broadcast (on LAN, or carried by a
++  // System Link transport), so there is nothing to advertise here.
++  return 0;
  }
  
  u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
-@@ -579,13 +894,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
+@@ -579,13 +844,13 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
  }
  
  u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
@@ -8121,13 +7746,11 @@ index 58e36a4..2b34c3e 100644
  
      uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
      XThread::SetLastError(error);
-@@ -603,6 +918,14 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+@@ -603,6 +868,12 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
      return -1;
    }
  
-+  if (OnlineClient::Enabled()) {
-+    OnlineClient::Get().OnCloseSocket(socket.get());
-+  }
++  syslink::Closed(socket_handle);
 +  {
 +    std::lock_guard<std::mutex> lock(g_lan_search.mutex);
 +    if (g_lan_search.socket == socket_handle) EndLanSearchLocked("screen closed");
@@ -8136,32 +7759,32 @@ index 58e36a4..2b34c3e 100644
    // TODO: Absolutely delete this object. It is no longer valid after calling
    // closesocket.
    socket->Close();
-@@ -670,12 +993,51 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+@@ -670,12 +941,46 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
    }
  
    N_XSOCKADDR_IN native_name(name);
-+  if (!OnlineClient::Enabled() && uint32_t(native_name.sin_addr) == 0) {
-+    if (uint32_t pinned = lan::BindAddress()) {
-+      native_name.sin_addr = pinned;
++  const uint16_t title_port = uint16_t(native_name.sin_port);
++  const bool via_transport = syslink::Active();
++  if (via_transport) {
++    // A System Link transport carries this socket's traffic: the host socket
++    // only takes a free loopback port (nothing reaches it from outside, and
++    // copies on one PC never collide on the title's port).
++    native_name.sin_addr = 0x7F000001u;
++    native_name.sin_port = 0;
++    REXLOG_INFO("[syslink] socket {:08X} on port {} goes through the transport", socket_handle,
++                title_port);
++  } else {
++    if (uint32_t(native_name.sin_addr) == 0) {
++      if (uint32_t pinned = lan::BindAddress()) {
++        native_name.sin_addr = pinned;
++      }
 +    }
-+  }
-+  REXLOG_INFO("[lan] bind socket {:08X} to {}:{}", socket_handle,
-+              lan::FormatAddress(native_name.sin_addr), uint16_t(native_name.sin_port));
-+#if REX_PLATFORM_WIN32
-+  if (OnlineClient::Enabled()) {
-+    // Let two local instances "bind" the same system-link port -- real match
-+    // transport goes through the relay, not this OS socket.
-+    int yes = 1;
-+    setsockopt(static_cast<SOCKET>(socket->native_handle()), SOL_SOCKET, SO_REUSEADDR,
-+               reinterpret_cast<char*>(&yes), sizeof(yes));
-+  }
-+#endif
-+  if (!OnlineClient::Enabled()) {
++    REXLOG_INFO("[lan] bind socket {:08X} to {}:{}", socket_handle,
++                lan::FormatAddress(native_name.sin_addr), uint16_t(native_name.sin_port));
 +    lan::AllowBroadcast(socket->native_handle());
 +  }
    X_STATUS status = socket->Bind(&native_name, namelen);
--  if (XFAILED(status)) {
-+  if (XFAILED(status) && !OnlineClient::Enabled()) {
+   if (XFAILED(status)) {
 +#if REX_PLATFORM_WIN32
 +    const int err = WSAGetLastError();
 +#else
@@ -8178,18 +7801,12 @@ index 58e36a4..2b34c3e 100644
      return -1;
    }
  
-+  // Online: register this instance as a peer + remember the match socket so
-+  // relayed packets get queued onto it. Succeed even if the OS bind collided.
-+  if (OnlineClient::Enabled()) {
-+    uint16_t port = native_name.sin_port;
-+    OnlineClient::Get().OnBind(socket.get(), port);
-+    return 0;
-+  }
-+
++  // Known by the title's port, so a transport can deliver to it.
++  syslink::Opened(socket_handle, title_port);
    return 0;
  }
  
-@@ -763,7 +1125,10 @@ struct host_set {
+@@ -763,7 +1068,10 @@ struct host_set {
        }
        // Convert from Xenia -> native
        auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
@@ -8201,18 +7818,18 @@ index 58e36a4..2b34c3e 100644
        this->sockets[i] = socket;
      }
    }
-@@ -881,6 +1246,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+@@ -881,6 +1189,10 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
    if (fromlen_ptr) {
      *fromlen_ptr = native_fromlen;
    }
-+  if (ret >= 0 && !OnlineClient::Enabled()) {
++  if (ret >= 0 && !syslink::Active()) {
 +    NoteLanReceive(socket_handle, uint32_t(native_from.sin_addr), uint16_t(native_from.sin_port),
 +                   ret);
 +  }
  
    if (ret == -1) {
  // TODO: Better way of getting the error code
-@@ -933,11 +1302,97 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
+@@ -933,11 +1245,99 @@ void NetDll_WSASetLastError_entry(u32 error_code) {
    XThread::SetLastError(error_code);
  }
  
@@ -8287,6 +7904,7 @@ index 58e36a4..2b34c3e 100644
 +  // No real registration needed for plaintext localhost play.
 +  const int n = g_ge_net_keys.fetch_add(1, std::memory_order_relaxed) + 1;
 +  REXKRNL_INFO("ge net: session key registered ({} registered)", n);
++  syslink::SessionKey(true);
 +  return 0;
 +}
 +
@@ -8294,6 +7912,7 @@ index 58e36a4..2b34c3e 100644
 +  int n = g_ge_net_keys.load(std::memory_order_relaxed);
 +  while (n > 0 && !g_ge_net_keys.compare_exchange_weak(n, n - 1)) {}
 +  REXKRNL_INFO("ge net: session key unregistered ({} registered)", n > 0 ? n - 1 : 0);
++  syslink::SessionKey(false);
 +  return 0;
 +}
 +
@@ -8310,7 +7929,7 @@ index 58e36a4..2b34c3e 100644
  REX_EXPORT(__imp__NetDll_XNetCleanup, rex::kernel::xam::NetDll_XNetCleanup_entry)
  REX_EXPORT(__imp__NetDll_XNetGetOpt, rex::kernel::xam::NetDll_XNetGetOpt_entry)
  REX_EXPORT(__imp__NetDll_XNetRandom, rex::kernel::xam::NetDll_XNetRandom_entry)
-@@ -1030,25 +1485,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
+@@ -1030,25 +1430,20 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
  REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
  REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
  REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
@@ -8336,7 +7955,7 @@ index 58e36a4..2b34c3e 100644
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
  REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
-@@ -1100,3 +1550,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+@@ -1100,3 +1495,32 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
  REX_EXPORT_STUB(__imp__NetDll_getpeername);
  REX_EXPORT_STUB(__imp__NetDll_getsockname);
  REX_EXPORT_STUB(__imp__NetDll_getsockopt);
@@ -8875,7 +8494,7 @@ index c24fbd1..d8d2395 100644
    REXSYS_DEBUG("XEvent {:08X} ({})", handle(), manual_reset_ ? "manual" : "auto");
    SaveObject(stream);
 diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
-index 2d13ac8..c5b8fe6 100644
+index 2d13ac8..5ee272e 100644
 --- a/src/system/xsocket.cpp
 +++ b/src/system/xsocket.cpp
 @@ -26,9 +26,18 @@
@@ -9074,50 +8693,62 @@ index 2d13ac8..c5b8fe6 100644
  
  X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
    int ret = connect(native_handle_, (sockaddr*)name, name_len);
-@@ -163,28 +327,30 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+@@ -161,30 +325,34 @@ int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
+   return recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
+ }
  
++int XSocket::RecvQueued(uint8_t* buf, uint32_t buf_len, N_XSOCKADDR_IN* from,
++                        uint32_t* from_len) {
++  std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
++  if (incoming_packets_.empty()) return -1;
++  packet* pkt = reinterpret_cast<packet*>(incoming_packets_.front());
++  const uint32_t data_len = std::min((uint32_t)pkt->data_len, buf_len);
++  std::memcpy(buf, pkt->data, data_len);
++  if (from) {
++    from->sin_family = 2;
++    from->sin_addr = pkt->src_ip;
++    from->sin_port = pkt->src_port;
++  }
++  if (from_len) {
++    *from_len = sizeof(sockaddr_in);
++  }
++  incoming_packets_.pop();
++  delete[] reinterpret_cast<uint8_t*>(pkt);
++  return int(data_len);
++}
++
  int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                        uint32_t* from_len) {
 -  // Pop from secure packets first
 -  // TODO(DrChat): Enable when I commit XNet
 -  /*
-+  // Pop from the queued (relayed) packets first. Used by the GoldenEye online
-+  // relay: packets delivered via the matchmaker are queued here with the
-+  // sender's virtual address, and returned to the game as if received normally.
++  // Packets a System Link transport delivered (ge_syslink.h) come first, with
++  // the sender's address as the transport gave it.
    {
-     std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
+-    std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
 -    if (incoming_packets_.size()) {
 -      packet* pkt = (packet*)incoming_packets_.front();
-+    if (!incoming_packets_.empty()) {
-+      packet* pkt = reinterpret_cast<packet*>(incoming_packets_.front());
-       int data_len = pkt->data_len;
-       std::memcpy(buf, pkt->data, std::min((uint32_t)pkt->data_len, buf_len));
- 
+-      int data_len = pkt->data_len;
+-      std::memcpy(buf, pkt->data, std::min((uint32_t)pkt->data_len, buf_len));
+-
 -      from->sin_family = 2;
 -      from->sin_addr = pkt->src_ip;
 -      from->sin_port = pkt->src_port;
-+      if (from) {
-+        from->sin_family = 2;
-+        from->sin_addr = pkt->src_ip;
-+        from->sin_port = pkt->src_port;
-+      }
-+      if (from_len) {
-+        *from_len = sizeof(sockaddr_in);
-+      }
- 
-       incoming_packets_.pop();
+-
+-      incoming_packets_.pop();
 -      uint8_t* pkt_ui8 = (uint8_t*)pkt;
 -      delete[] pkt_ui8;
 -
-+      delete[] reinterpret_cast<uint8_t*>(pkt);
-       return data_len;
-     }
+-      return data_len;
+-    }
++    const int queued = RecvQueued(buf, buf_len, from, from_len);
++    if (queued >= 0) return queued;
    }
 -  */
  
    sockaddr_in nfrom;
    socklen_t nfromlen = sizeof(sockaddr_in);
-@@ -192,8 +358,8 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+@@ -192,8 +360,8 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
                       (sockaddr*)&nfrom, &nfromlen);
    if (from) {
      from->sin_family = nfrom.sin_family;
@@ -9128,7 +8759,7 @@ index 2d13ac8..c5b8fe6 100644
      std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
    }
  
-@@ -221,15 +387,17 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
+@@ -221,15 +389,17 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
    }
    */
  
@@ -9151,6 +8782,23 @@ index 2d13ac8..c5b8fe6 100644
  }
  
  bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {
+@@ -241,9 +411,14 @@ bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf
+   std::memcpy(pkt->data, buf, len);
+ 
+   std::lock_guard<std::mutex> lock(incoming_packet_mutex_);
++  // A title that stops reading (a screen left open) must not grow the queue
++  // without end: past 1024 waiting packets the oldest is dropped, as a full
++  // host socket buffer would.
++  if (incoming_packets_.size() >= 1024) {
++    delete[] incoming_packets_.front();
++    incoming_packets_.pop();
++  }
+   incoming_packets_.push((uint8_t*)pkt);
+-
+-  // TODO: Limit on number of incoming packets?
+   return true;
+ }
+ 
 diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
 index 77bce25..efa7452 100644
 --- a/src/system/xthread.cpp

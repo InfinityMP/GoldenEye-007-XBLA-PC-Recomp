@@ -43,6 +43,9 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/virtual_key.h>
 #include <rex/kernel/xam/ge_online_control.h>
+
+#include "ge_plugins.h"
+#include "plugin/ge_plugin.h"  // GE_ROW_*
 #include <rex/system/xam/user_profile.h>
 
 #include <filesystem>
@@ -179,8 +182,9 @@ std::function<void()> g_restart;
 std::function<void(int, int)> g_window_size;
 
 // ---------------------------------------------------------------- pages ---
-enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad };
+enum class Page { None, Keyboard, Video, PostFx, Online, Bindings1, Bindings2, Update, Gamepad, Mod };
 Page g_page = Page::None;
+int g_mod_page = 0;  // Page::Mod: which plugin's page (ge_plugins.h)
 bool g_leave_page = false;  // a Done row asked to go back to Help & Options
 
 enum class RowKind { Toggle, Choice, Slider, Action, Text, Key, Label };
@@ -218,8 +222,6 @@ void ApplyLive(const char* cvar, const std::string& v) {
     if (g_upscaling_changed) g_upscaling_changed();
   } else if (std::strcmp(cvar, "ge_username") == 0) {
     ge::ApplyPlayerName(v);
-  } else if (std::strncmp(cvar, "ge_online_", 10) == 0) {
-    rex::kernel::xam::GeOnlineReconnect();
   }
 }
 void SetS(const char* cvar, const std::string& v) {
@@ -926,6 +928,14 @@ std::vector<Row> BuildPage(Page page) {
       Row name{RowKind::Text, "Player Name:", "ge_username"};
       name.max_len = 15;
       rows.push_back(name);
+      // Mods' pages (a mod that carries System Link, say): one row each.
+      for (const auto& p : ge::plugins::Pages()) {
+        const int id = p.id;
+        AddAction(rows, p.entry.c_str(), [id] {
+          g_mod_page = id;
+          g_page = Page::Mod;
+        });
+      }
       AddAction(rows, "Done", [] {
         RestartIfNetAddressChanged();
         g_leave_page = true;
@@ -935,6 +945,27 @@ std::vector<Row> BuildPage(Page page) {
     case Page::Update:
       BuildUpdatePage(rows);
       break;
+    case Page::Mod: {
+      // A mod's own page: its rows, as it gives them each frame.
+      const int id = g_mod_page;
+      for (const auto& pr : ge::plugins::PageRows(id)) {
+        if (pr.kind == GE_ROW_ACTION) {
+          const int action = pr.action;
+          const std::string value = pr.value;
+          AddAction(rows, pr.label.c_str(), [id, action] { ge::plugins::PageAct(id, action); },
+                    value.empty() ? std::function<std::string()>() : [value] { return value; });
+        } else {
+          const std::string value = pr.value;
+          std::string label = pr.label;
+          if (pr.kind == GE_ROW_WARN) label = "! " + label;
+          rows.push_back(Row{RowKind::Label, label, nullptr, {}, 0, 1, 0.1f, nullptr,
+                             value.empty() ? std::function<std::string()>()
+                                           : std::function<std::string()>([value] { return value; })});
+        }
+      }
+      AddAction(rows, "Done", [] { g_page = Page::Online; });
+      break;
+    }
     case Page::None:
       break;
   }
@@ -1288,6 +1319,7 @@ bool UpdatePage(PPCContext& ctx, uint8_t* base) {
   if (ButtonPressed(ctx, base, kBackMask)) {
     const Page parent = (g_page == Page::PostFx)                                   ? Page::Video
                         : (g_page >= Page::Bindings1 && g_page <= Page::Bindings2) ? Page::Keyboard
+                        : (g_page == Page::Mod)                                    ? Page::Online
                                                                                    : Page::None;
     PlaySelectSound(ctx, base);
     if (g_page == Page::Update) {

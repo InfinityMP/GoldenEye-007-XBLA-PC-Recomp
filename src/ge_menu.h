@@ -33,9 +33,8 @@ class GeMenuDialog : public rex::ui::ImGuiDialog {
     std::function<void(bool)> request_fullscreen;
     // Persist current cvar values to the config file.
     std::function<void()> persist_config;
-    // Save & relaunch. The ONLINE tab calls this after writing the username /
-    // server / online-enable cvars so they take effect on a clean reboot (they
-    // are read at startup, not live).
+    // Save & relaunch. The ONLINE tab calls this after writing the username so
+    // it takes effect on a clean reboot (it is read at startup, not live).
     std::function<void()> request_restart;
   };
 
@@ -76,8 +75,5 @@ class GeMenuDialog : public rex::ui::ImGuiDialog {
   // ONLINE tab edit state, loaded from the cvars the first time the tab shows
   // (so typing doesn't fight a per-frame reload). Applied on Save & Restart.
   bool online_loaded_ = false;
-  bool online_enable_ = false;
-  int online_port_ = 31000;     // ge_online_port (must match the server)
   char username_buf_[16] = {};  // ge_username (max 15 + null)
-  char server_buf_[64] = {};    // ge_online_server (IP or hostname)
 };

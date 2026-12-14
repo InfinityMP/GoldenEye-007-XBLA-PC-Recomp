@@ -20,6 +20,9 @@
 
 namespace ge {
 
+// --instance N (ge_plugins.cpp): 0, or one of several copies of the game on this PC.
+int Instance();
+
 inline bool InRuntimeFolder() {
   std::string name = rex::filesystem::GetExecutableFolder().filename().string();
   for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -43,13 +46,16 @@ inline std::filesystem::path CustomUserDataRoot() {
   return std::filesystem::path(std::u8string(line.begin(), line.end()));
 }
 
-// Saves, settings and caches: the chosen folder, else <data root>\userdata.
+// Saves, settings and caches: the chosen folder, else <data root>\userdata. Instance N of several
+// copies on one PC (--instance N) keeps its own in <that folder>\instance-N.
 inline std::filesystem::path UserDataRoot() {
   const auto custom = CustomUserDataRoot();
-  return custom.empty() ? DataRoot() / "userdata" : custom;
+  const auto base = custom.empty() ? DataRoot() / "userdata" : custom;
+  return Instance() > 0 ? base / ("instance-" + std::to_string(Instance())) : base;
 }
 
 inline std::filesystem::path ConfigPath() {
+  if (Instance() > 0) return UserDataRoot() / "ge.toml";
   return InRuntimeFolder() ? UserDataRoot() / "ge.toml" : DataRoot() / "ge.toml";
 }
 
