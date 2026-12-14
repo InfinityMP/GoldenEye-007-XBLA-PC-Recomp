@@ -280,6 +280,16 @@ $personal = @($env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE, $env:OneDrive)
 $personal += @($personal | Where-Object { $_ -like "*\*" } | ForEach-Object { $_.Replace("\", "/") })
 $latin1 = [System.Text.Encoding]::GetEncoding(28591)
 foreach ($file in $stagedFiles) {
+    # Microsoft's own binaries (the shader compiler, the VC++ runtime), validly signed by Microsoft,
+    # were built on Microsoft's machines, not this one: a short PC name can occur in them by chance
+    # (dxcompiler.dll's Intel extension names). Everything built here is still searched.
+    if ($file.Extension -eq ".dll") {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+        if ($signature.Status -eq "Valid" -and $signature.SignerCertificate -and
+            $signature.SignerCertificate.Subject -match '^CN=Microsoft Corporation, O=Microsoft Corporation,') {
+            continue
+        }
+    }
     $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
     $asText = $latin1.GetString($bytes)
     $asWide = [System.Text.Encoding]::Unicode.GetString($bytes) + [System.Text.Encoding]::Unicode.GetString($bytes, 1, [Math]::Max(0, $bytes.Length - 1))
