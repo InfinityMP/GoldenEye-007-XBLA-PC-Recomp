@@ -17,6 +17,10 @@ A mod is loaded when it is enabled in any of these, which add up:
 - `--mods=<mod>,<mod>` on the command line
 - the `GE_MODS` environment variable
 
+When none of them names a mod, every installed mod is loaded (each folder under `mods/` with a `plugin`
+folder, in name order), so a mod extracted into `mods/` plays as it is. `mods = "none"` (or `GE_MODS=none`)
+loads no mod at all.
+
 Every plugin of an enabled mod is loaded once, after `ge.toml` and before the game's first instruction. The
 log says what happened: `[mods] <mod>: <file> loaded`, `declined (<code>): <why>`, or why it failed, then one
 summary line.

@@ -1,7 +1,8 @@
 // Mods: native plugins (src/plugin/ge_plugin.h, docs/PLUGIN-ABI.md).
 //
 // A mod is a folder <game folder>/mods/<mod>; its plugins are the .dll (Windows) or .so (Linux)
-// files in <mod>/plugin. Enabled mods (ge.toml `mods`, --mods, GE_MODS; they add up) are loaded
+// files in <mod>/plugin. Enabled mods (ge.toml `mods`, --mods, GE_MODS; they add up; none chosen:
+// every installed one; "none": no mod) are loaded
 // once, from OnPreSetup: after ge.toml, before the game's first instruction, so a mod's System Link
 // transport is set before the game opens a socket. The game itself never goes online: a mod that
 // wants to, does it on its own sockets through the System Link transport (ge_syslink.h).
@@ -40,7 +41,8 @@
 #endif
 
 REXCVAR_DEFINE_STRING(mods, "", "Mods",
-                      "Mods to load, comma-separated folder names under <game folder>/mods");
+                      "Mods to load, comma-separated folder names under <game folder>/mods. Empty: every installed "
+                      "mod. none: no mod");
 REXCVAR_DEFINE_INT32(instance, 0, "Mods",
                      "One of several copies of the game on this PC (1-8): its own saves, settings "
                      "and mod data, System Link on 127.0.0.N. Command line only");
@@ -466,8 +468,26 @@ std::vector<std::string> EnabledMods() {
       if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
     }
   };
-  add_list(REXCVAR_GET(mods));
-  if (const char* e = std::getenv("GE_MODS")) add_list(e);
+  const std::string chosen = REXCVAR_GET(mods);
+  const char* env = std::getenv("GE_MODS");
+  // "none": no mod at all, whatever is installed.
+  if (chosen == "none" || (env && std::string(env) == "none")) return {};
+  add_list(chosen);
+  if (env) add_list(env);
+  // Nothing chosen: every installed mod (a folder under mods/ with a plugin folder), in name order,
+  // so a mod extracted into mods/ plays without editing ge.toml.
+  if (out.empty() && chosen.empty() && !env) {
+    std::error_code ec;
+    std::vector<std::string> found;
+    for (const auto& e : std::filesystem::directory_iterator(ge::DataRoot() / "mods", ec)) {
+      const std::string name = Utf8(e.path().filename());
+      if (e.is_directory() && ValidModName(name) && std::filesystem::is_directory(e.path() / "plugin", ec))
+        found.push_back(name);
+    }
+    std::sort(found.begin(), found.end());
+    for (const auto& m : found) out.push_back(m);
+    if (!out.empty()) REXLOG_INFO("[mods] none chosen in ge.toml: loading the {} installed", out.size());
+  }
   return out;
 }
 
