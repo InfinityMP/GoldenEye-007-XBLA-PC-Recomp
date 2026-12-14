@@ -16,6 +16,11 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^[0-9][0-9A-Za-z.-]*$') { throw "Unexpected version text: $Version" }
 $llvm = 'C:\Program Files\LLVM\bin'
+# Without a standalone LLVM there, the one on PATH (Visual Studio's own, in its developer shell).
+if (-not (Test-Path -LiteralPath (Join-Path $llvm 'clang-cl.exe'))) {
+    $onPath = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+    if ($onPath) { $llvm = Split-Path -Parent $onPath.Source }
+}
 $clang = Join-Path $llvm 'clang-cl.exe'
 $rc = Join-Path $llvm 'llvm-rc.exe'
 foreach ($tool in @($clang, $rc)) {
