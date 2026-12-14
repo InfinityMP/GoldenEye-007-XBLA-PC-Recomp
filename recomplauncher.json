@@ -2,7 +2,7 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "GoldenEye 007 XBLA PC Recomp",
-  "repo": "CaiusCodes/GoldenEye-007-XBLA-PC-Recomp",
+  "repo": "InfinityMP/GoldenEye-007-XBLA-PC-Recomp",
   "inputs": [
     {
       "id": "game",

@@ -34,7 +34,7 @@
 namespace ge::update {
 
 inline const wchar_t* const kReleasesApi =
-    L"https://api.github.com/repos/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest";
+    L"https://api.github.com/repos/InfinityMP/GoldenEye-007-XBLA-PC-Recomp/releases/latest";
 inline const char* const kZipPrefix = "GoldenEye-007-XBLA-PC-Recomp-v";
 
 inline std::wstring Widen(const std::string& s) {

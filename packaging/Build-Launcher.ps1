@@ -87,7 +87,7 @@ BEGIN
       VALUE "InternalName", "GoldenEye 007 launcher"
       VALUE "OriginalFilename", "GoldenEye 007.exe"
       VALUE "LegalCopyright", "Open source (GPL-3.0 launcher; Unlicense and MIT game), see licenses folder"
-      VALUE "Comments", "https://github.com/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp"
+      VALUE "Comments", "https://github.com/InfinityMP/GoldenEye-007-XBLA-PC-Recomp"
     END
   END
   BLOCK "VarFileInfo"

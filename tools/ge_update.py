@@ -37,7 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-API = "https://api.github.com/repos/CaiusCodes/GoldenEye-007-XBLA-PC-Recomp/releases/latest"
+API = "https://api.github.com/repos/InfinityMP/GoldenEye-007-XBLA-PC-Recomp/releases/latest"
 PREFIX = "GoldenEye-007-XBLA-PC-Recomp-v"
 SUFFIX = "-linux-x86_64.tar.gz"
 TOP = "GoldenEye 007"
