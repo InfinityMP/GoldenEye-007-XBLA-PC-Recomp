@@ -31,6 +31,21 @@ std::vector<PageRow> PageRows(int id);
 void PageAct(int id, int action);
 void PageFieldSet(int id, int action, const std::string& text);
 
+// Online matches in the Multiplayer menu (GePluginOnline), by the one mod that has them. Game thread.
+struct OnlineMatch {
+  uint32_t id = 0;
+  std::string host;
+  int players = 0, max_players = 0;
+};
+std::string OnlineEntry();             // the row's name, "" when no mod has online matches
+int OnlineState(std::string& text);    // GE_ONLINE_*
+bool OnlineMatches(std::vector<OnlineMatch>& out);  // false: not read yet
+void OnlineHost();
+void OnlineJoin(uint32_t id);
+void OnlineLeave();
+// This copy's address as the System Link transport gives it, 0 while the LAN carries it.
+uint32_t TransportAddress();
+
 // The player name a mod locked (its online gamertag), "" when none: the menus show it and do not
 // let the name be changed. Any thread.
 std::string LockedPlayerName();

@@ -51,6 +51,7 @@ reordered or removed, and a plugin checks `GE_PLUGIN_HAS(api, field)` before it 
 | `syslink_set`, `syslink_deliver`, `lan_address` | the System Link transport (below) |
 | `player_name`, `set_player_name` | the name other players see (Online Settings > Player Name) |
 | `lock_player_name` | the name locked to the mod's (an online gamertag): the menus show it and don't let it change; NULL lets go |
+| `online_set` | online matches of the mod's own in the Multiplayer menu (below) |
 | `page_set` | a page of the mod's own in the game's menu (below) |
 | `on_exit` | called once when the game closes, whatever closes it |
 
@@ -72,8 +73,22 @@ While `active()` returns nonzero:
   creates or joins a match (1) or leaves one (0).
 
 Addresses and ports are in host byte order. Callbacks run on game threads: return quickly and never block.
-Switch `active()` only between matches. With no transport, or an inactive one, System Link is the LAN path,
+Switch `active()` only between matches. The game reads its own address again when the transport turns on or off,
+or gives another one. With no transport, or an inactive one, System Link is the LAN path,
 unchanged.
+
+## Online matches in the Multiplayer menu
+
+`online_set` adds a row (`entry`) under "LAN or Virtual LAN" that opens the same Create Match / Join Match page.
+The mod brings the players together, and the game makes and joins the match itself over the mod's System Link
+transport. One mod has the row: the first that sets it.
+
+- Create Match calls `host()`. Once `state()` is `GE_ONLINE_IN` the game creates its match.
+- Join Match lists `matches()`. The one picked goes to `join(id)`, and once `state()` is `GE_ONLINE_IN` the game
+  searches over the transport and joins the host's match.
+- `state()` is `GE_ONLINE_BUSY` from the `host()` or `join()` call until it worked or failed. Its text is shown to
+  the player: why nothing can be played (`GE_ONLINE_OFF`), or why the last call failed (`GE_ONLINE_READY`).
+- `leave()` comes when the player goes back to the page or to Multiplayer Modes.
 
 ## A page in the menu
 
@@ -95,7 +110,7 @@ with different N play each other over LAN with no network at all, and a mod can 
 
 [`tools/plugin/probe_plugin.c`](../tools/plugin/probe_plugin.c) is a complete small mod. It carries System Link
 between copies on one PC over UDP sockets of its own (port P on 20000+P), with a page that shows its counters
-and switches it on and off. The build puts it in `<build>/mods/probe/plugin`:
+and switches it on and off, and a "Probe" row of online matches (copies that host tell the others on UDP 19999). The build puts it in `<build>/mods/probe/plugin`:
 
     "GoldenEye 007.exe" --instance=1 --mods=probe
     "GoldenEye 007.exe" --instance=2 --mods=probe

@@ -70,6 +70,42 @@ registers = []
 after_instruction = false
 jump_address = 0x820F285C
 
+# The menu's third row (the XEX has its Xbox Live row's draw and press patched out; the press is
+# the branch above): a mod's online matches (ge_native_menu.cpp, ge_online_*).
+[[midasm_hook]]
+address = 0x820F2834
+name = "ge_online_select"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820FFC10
+name = "ge_online_draw_entry"
+registers = ["r31"]
+after_instruction = false
+# Create or Join Match (menu 28), opened from that row: a select on Create Match hosts first, a
+# select on either waits while that runs; its status line before the crosshair is drawn.
+[[midasm_hook]]
+address = 0x820F2C08
+name = "ge_online_create_press"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x820F2C44
+name = "ge_online_join_press"
+registers = ["r3"]
+after_instruction = false
+[[midasm_hook]]
+address = 0x82100728
+name = "ge_online_draw_status"
+registers = ["r3"]
+after_instruction = false
+# Join screen (menu 30): the mod's matches, before the crosshair is drawn.
+[[midasm_hook]]
+address = 0x82101E58
+name = "ge_online_draw_matches"
+registers = ["r3"]
+after_instruction = false
+
 [[midasm_hook]]
 address = 0x82199944
 name = "ge_diag_vdswap"

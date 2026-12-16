@@ -112,6 +112,8 @@ std::mutex g_mutex;  // the list, pages and transport owner
 std::vector<std::unique_ptr<GePlugin>> g_plugins;
 GePlugin* g_syslink_owner = nullptr;
 GeSyslinkTransport g_transport{};
+GePlugin* g_online_owner = nullptr;
+GePluginOnline g_online{};
 std::string g_game_build;
 int g_next_page_id = 1;
 GePluginApi g_api{};
@@ -395,6 +397,36 @@ int ApiPageSet(GePlugin* self, const GePluginPage* page) {
   return 1;
 }
 
+int ApiOnlineSet(GePlugin* self, const GePluginOnline* online) {
+  if (!self) return 0;
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (g_online_owner && g_online_owner != self) {
+    REXLOG_WARN("[mods] {} asked for the online matches, but {} has them", self->mod,
+                g_online_owner->mod);
+    return 0;
+  }
+  if (!online) {
+    g_online_owner = nullptr;
+    g_online = {};
+    return 1;
+  }
+  if (online->size < offsetof(GePluginOnline, leave) + sizeof(online->leave) || !online->entry ||
+      !*online->entry || !online->state || !online->matches || !online->host || !online->join ||
+      !online->leave)
+    return 0;
+  g_online = {};
+  std::memcpy(&g_online, online, std::min<size_t>(online->size, sizeof(g_online)));
+  g_online_owner = self;
+  REXLOG_INFO("[mods] {} adds '{}' to the Multiplayer menu", self->mod, online->entry);
+  return 1;
+}
+
+std::optional<GePluginOnline> Online() {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  if (!g_online_owner) return std::nullopt;
+  return g_online;
+}
+
 void ApiOnExit(GePlugin* self, void (*fn)(void*), void* user) {
   if (!self || !fn) return;
   std::lock_guard<std::mutex> lock(g_mutex);
@@ -423,6 +455,7 @@ void BuildApi() {
   g_api.page_set = ApiPageSet;
   g_api.on_exit = ApiOnExit;
   g_api.lock_player_name = ApiLockPlayerName;
+  g_api.online_set = ApiOnlineSet;
 }
 
 // ---- loading ----
@@ -568,6 +601,7 @@ void LoadEnabled() {
         // Undo what it set up before declining.
         ApiSyslinkSet(raw, nullptr);
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_online_owner == raw) g_online_owner = nullptr;
         CloseLibrary(raw->lib);
         g_plugins.erase(std::find_if(g_plugins.begin(), g_plugins.end(),
                                      [raw](const auto& q) { return q.get() == raw; }));
@@ -593,6 +627,37 @@ void RunExitHooks() {
   }
   for (const auto& [fn, user] : hooks) fn(user);
 }
+
+std::string OnlineEntry() {
+  const auto o = Online();
+  return o ? std::string(o->entry).substr(0, 24) : std::string();
+}
+int OnlineState(std::string& text) {
+  text.clear();
+  const auto o = Online();
+  if (!o) return GE_ONLINE_OFF;
+  char buf[256] = "";
+  const int state = o->state(o->user, buf, sizeof(buf));
+  buf[sizeof(buf) - 1] = 0;
+  text = buf;
+  return state;
+}
+bool OnlineMatches(std::vector<OnlineMatch>& out) {
+  out.clear();
+  const auto o = Online();
+  if (!o) return false;
+  std::array<GeOnlineMatch, 16> m{};
+  const int n = o->matches(o->user, m.data(), int(m.size()));
+  for (int i = 0; i < std::min(n, int(m.size())); ++i) {
+    m[i].host[sizeof(m[i].host) - 1] = 0;
+    out.push_back({m[i].id, m[i].host, m[i].players, m[i].max_players});
+  }
+  return n >= 0;
+}
+void OnlineHost() { if (const auto o = Online()) o->host(o->user); }
+void OnlineJoin(uint32_t id) { if (const auto o = Online()) o->join(o->user, id); }
+void OnlineLeave() { if (const auto o = Online()) o->leave(o->user); }
+uint32_t TransportAddress() { return TActive(nullptr) ? TAddress(nullptr) : 0; }
 
 std::vector<PageEntry> Pages() {
   std::lock_guard<std::mutex> lock(g_mutex);

@@ -1444,8 +1444,11 @@ void SetWindowSizeHandler(std::function<void(int, int)> handler) {
 
 namespace ge { bool SetGameText(uint8_t* base, uint32_t id, const std::string& text); }
 
+uint32_t ge_online_title(uint8_t* base, uint32_t id);  // below
 // String lookup (sub_82136AD8 entry): our ids come from guest memory.
 bool ge_str_lookup(PPCRegister& r3) {
+  if (r3.u32 == 0x9D38u || r3.u32 == 0x9D39u || r3.u32 == 0x9D76u)
+    r3.u64 = ge_online_title(rex::system::kernel_state()->memory()->virtual_membase(), r3.u32);
   if (r3.u32 == 0x9D8Fu) {  // "View Layout:" on the multiplayer pages
     uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
     if (ge::SetGameText(base, 0xF0C7u, "Screen Layout:")) r3.u64 = 0xF0C7u;
@@ -2482,11 +2485,12 @@ void ge_main_menu_version() {
   STF32(base, font_data + 6544, saved_y);
 }
 
+bool OnlineJoinShown();  // below: the join screen lists a mod's online matches
 // Draw: before the crosshair is drawn at the end of the results screen
 // (0x82101C50 with games listed, 0x82101D70 with none).
 void ge_lan_draw_refresh(PPCRegister& /*r3*/) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
-  if (!EnsureGuestBlocks(base) || LD32(base, kLanState) != 2) return;
+  if (!EnsureGuestBlocks(base) || LD32(base, kLanState) != 2 || OnlineJoinShown()) return;
   const uint64_t keep3 = ctx->r3.u64, keep4 = ctx->r4.u64, keep5 = ctx->r5.u64;
   GuestFrame frame(*ctx);
   const uint32_t sp = frame.sp;
@@ -2509,8 +2513,10 @@ void ge_lan_draw_refresh(PPCRegister& /*r3*/) {
 
 // Update (sub_820F3310 entry): a select press on Refresh restarts the search
 // and skips this frame's update, so the press does not also join or create.
+bool OnlineJoinScreen(PPCContext& ctx, uint8_t* base);  // below
 bool ge_lan_refresh_update(PPCRegister& /*r3*/) {
   PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  if (OnlineJoinScreen(*ctx, base)) return false;
   if (!g_string_block || LD32(base, kLanState) != 2) return false;
   const uint64_t keep3 = ctx->r3.u64;
   GuestFrame frame(*ctx);
@@ -2544,8 +2550,367 @@ bool ge_lan_refresh_update(PPCRegister& /*r3*/) {
 // the highlight to 0x82101D34).
 bool ge_lan_skip_create_highlight(PPCRegister& /*r11*/) {
   uint8_t* base = rex::system::kernel_state()->memory()->virtual_membase();
+  if (OnlineJoinShown()) return true;
   return LD32(base, kLanState) == 2 && LanRefreshHover(base, 175.0f, g_lan_refresh_w);
 }
+
+// --- Online matches (GePluginOnline): a mod's row in Multiplayer Modes --------
+// "Infinity", say, under "LAN or Virtual LAN". It opens the game's own Create or
+// Join Match page (menu 28) and join screen (menu 30). The mod brings the
+// players together and carries System Link between them; the game then creates
+// or joins its match as on a LAN. What is added here is only the waiting:
+//   Create Match: the mod hosts, and once it does the page goes on to menu 29
+//     (the game creates its match) by itself;
+//   Join Match: the join screen is held in a state of ours (kOnlineList: the
+//     game's update then handles only the crosshair and Previous / Back) while
+//     the mod's matches are listed. The picked one is joined, then the game's
+//     search runs (state 0, 1, 2) and the one match it finds, the host's, is
+//     joined the way the screen's own select does (state 3).
+// Back on menu 27 or 28 the player is out of the mod's match.
+namespace {
+constexpr uint32_t kMenuNow = 0x8272B35Cu;
+constexpr uint32_t kMenuNext = 0x8272B364u;      // what the menus' selects write (-1 none)
+constexpr uint32_t kMenuModes = 27u, kMenuCreateJoin = 28u, kMenuCreate = 29u, kMenuJoin = 30u;
+constexpr uint32_t kModeIsNetwork = 0x82F60FB4u;  // set with the mode by the menu's select
+constexpr uint32_t kOnPreviousTab = 0x82F60FA8u;  // the crosshair is on it (set by each page's update)
+constexpr uint32_t kCreatedHere = 0x82F61022u;    // byte: menu 29 was opened by Create Match
+constexpr uint32_t kSessionState = 0x8307C848u;   // 0 no session
+constexpr uint32_t kTitleAddressRead = 0x8307C84Du;  // byte: XNetGetTitleXnAddr was read (once)
+constexpr uint32_t kOnlineList = 5;  // kLanState: a value the game's screen does nothing in
+constexpr float kOnlineX = 50.0f, kOnlineRowY = 114.0f, kOnlineStep = 20.0f;
+constexpr int kOnlineRows = 8;
+constexpr uint32_t kTxtOnlineEntry = kCustomBase + 10, kTxtOnlineTitle = kCustomBase + 11,
+                   kTxtOnlineCreate = kCustomBase + 12, kTxtOnlineJoin = kCustomBase + 13;
+constexpr uint32_t kTxtOnlineRow = kCustomBase + 140;     // kOnlineRows
+constexpr uint32_t kTxtOnlineStatus = kCustomBase + 150;  // kOnlineStatusLines
+constexpr int kOnlineStatusLines = 4;
+
+enum class OnlineStep { None, Hosting, Listing, Joining, Searching };
+struct OnlineMenu {
+  bool on = false;       // the player came in through the online row
+  bool entered = false;  // host() or join() was called since the last leave()
+  uint64_t leaving_ms = 0;  // leave() is due since then (0: not): once the game's session is closed
+  OnlineStep step = OnlineStep::None;
+  uint64_t step_ms = 0;
+  std::string joining;   // the host's name
+  std::string error;     // of a join the game could not finish
+  uint32_t last_menu = 0;
+  uint32_t address = 0;  // the transport's, as last given to the game
+  std::vector<ge::plugins::OnlineMatch> matches;
+  bool listed = false;
+} g_online_menu;
+
+void SetOnlineStep(OnlineStep step) {
+  g_online_menu.step = step;
+  g_online_menu.step_ms = GetTickCount64();
+}
+
+// Out of the mod's match. The game first says goodbye to the others over the
+// transport (about a second, its session still open): until then it must go on
+// carrying, or the host keeps a player who is gone (OnlineLeaveTick).
+void LeaveOnline() {
+  if (g_online_menu.entered) g_online_menu.leaving_ms = GetTickCount64();
+  g_online_menu.entered = false;
+  SetOnlineStep(OnlineStep::None);
+}
+void OnlineLeaveTick(uint8_t* base) {
+  OnlineMenu& m = g_online_menu;
+  if (!m.leaving_ms) return;
+  if (LD32(base, kSessionState) != 0 && GetTickCount64() - m.leaving_ms < 10000) return;
+  m.leaving_ms = 0;
+  ge::plugins::OnlineLeave();
+}
+
+// The game reads its own address once, at boot, and puts it in every match it
+// creates or joins. With the transport on or off since, it is another one: the
+// flag cleared, the game reads it again on its next frame. Never in a session.
+// True when the address the game holds is the one in use.
+bool TitleAddressCurrent(uint8_t* base) {
+  const uint32_t now = ge::plugins::TransportAddress();
+  if (now != g_online_menu.address && LD32(base, kSessionState) == 0) {
+    REXKRNL_INFO("GEONLINE this copy's address changed: the game reads it again");
+    g_online_menu.address = now;
+    base[kTitleAddressRead] = 0;
+  }
+  return now == g_online_menu.address && base[kTitleAddressRead] != 0;
+}
+
+// Text as lines of at most 44 characters, broken at spaces.
+std::vector<std::string> OnlineLines(const std::string& text) {
+  constexpr size_t kWidth = 44;
+  std::vector<std::string> out;
+  size_t at = 0;
+  while (at < text.size() && out.size() < size_t(kOnlineStatusLines)) {
+    size_t n = std::min(kWidth, text.size() - at);
+    if (at + n < text.size()) {
+      const size_t space = text.rfind(' ', at + n);
+      if (space != std::string::npos && space > at) n = space - at;
+    }
+    out.push_back(text.substr(at, n));
+    at += n;
+    while (at < text.size() && text[at] == ' ') ++at;
+  }
+  return out;
+}
+
+void DrawOnlineText(PPCContext& ctx, uint8_t* base, uint32_t sp, const std::string& text, float y) {
+  const auto lines = OnlineLines(text);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    const uint32_t id = kTxtOnlineStatus + uint32_t(i);
+    SetCustomText(base, id, lines[i]);
+    DrawText(ctx, base, sp, LookupText(ctx, base, id), kOnlineX, y + 18.0f * float(i), 160);
+  }
+}
+
+// What the player is told now, "" for nothing.
+std::string OnlineStatusText() {
+  std::string text;
+  const int state = ge::plugins::OnlineState(text);
+  switch (g_online_menu.step) {
+    case OnlineStep::Hosting: return "Creating match...";
+    case OnlineStep::Joining:
+    case OnlineStep::Searching: return "Joining " + g_online_menu.joining + "...";
+    default: break;
+  }
+  if (!text.empty()) return text;
+  if (!g_online_menu.error.empty()) return g_online_menu.error;
+  return state == GE_ONLINE_OFF ? "Not available now." : "";
+}
+
+// The match the crosshair picks, as on the game's own list: the one at its height, the first above
+// them and the last below; none on the Previous tab.
+int OnlineRowAt(uint8_t* base) {
+  if (g_online_menu.matches.empty() || LD32(base, kOnPreviousTab) != 0) return -1;
+  const float cy = LDF32(base, kCursorY);
+  const int row = static_cast<int>(std::max(0.0f, (cy - kOnlineRowY) / kOnlineStep));
+  return std::min(row, static_cast<int>(g_online_menu.matches.size()) - 1);
+}
+
+// The join screen's update, before the game's (which still runs).
+void OnlineJoinUpdate(PPCContext& ctx, uint8_t* base) {
+  OnlineMenu& m = g_online_menu;
+  const uint32_t lan = LD32(base, kLanState);
+  std::string text;
+  const int state = ge::plugins::OnlineState(text);
+  const uint64_t in_step = GetTickCount64() - m.step_ms;
+  // Out of the match, and the list again.
+  const auto fail = [&](const std::string& why) {
+    REXKRNL_INFO("GEONLINE join of {}: {}", m.joining, why);
+    LeaveOnline();
+    m.error = why;
+    SetOnlineStep(OnlineStep::Listing);
+    ST32(base, kLanState, kOnlineList);
+  };
+  switch (m.step) {
+    case OnlineStep::Joining:
+      if (state == GE_ONLINE_IN) {
+        if (!TitleAddressCurrent(base)) break;
+        SetOnlineStep(OnlineStep::Searching);
+        ST32(base, kLanState, 0);  // the game's own search
+      } else if (state != GE_ONLINE_BUSY) {
+        fail(text.empty() ? "Could not join that match." : text);
+      } else if (in_step > 45000) {
+        fail("Could not reach " + m.joining + ".");
+      }
+      break;
+    case OnlineStep::Searching: {
+      if (lan == 4) {
+        fail("Could not join " + m.joining + ".");
+        break;
+      }
+      if (lan != 2) break;  // searching, or joining
+      sub_8215E5B0(ctx, base);
+      if (static_cast<int32_t>(ctx.r3.u32) > 0) {
+        // As the screen's select on the first row does (0x820F3524).
+        ctx.r3.u64 = 0;
+        sub_8215E5C0(ctx, base);
+        const uint32_t found = ctx.r3.u32;
+        if (!found) break;
+        ctx.r4.u64 = found + 16;
+        ctx.r5.u64 = found + 32;
+        ctx.r6.u64 = LD32(base, found);
+        ctx.r7.u64 = 1;
+        ctx.r3.u64 = found + 8;
+        sub_82164120(ctx, base);
+        ST32(base, kLanState, 3);
+        REXKRNL_INFO("GEONLINE found the match of {}: joining it", m.joining);
+      } else if (in_step > 20000) {
+        fail(m.joining + " is not in the lobby.");
+      } else {
+        ST32(base, kLanState, 0);  // the host may still be creating it
+      }
+      break;
+    }
+    default: {
+      if (m.step != OnlineStep::Listing) SetOnlineStep(OnlineStep::Listing);
+      ST32(base, kLanState, kOnlineList);
+      m.listed = ge::plugins::OnlineMatches(m.matches);
+      if (m.matches.size() > size_t(kOnlineRows)) m.matches.resize(kOnlineRows);
+      const int row = OnlineRowAt(base);
+      if (row < 0 || state != GE_ONLINE_READY || m.leaving_ms || !ButtonPressed(ctx, base, kSelectMask)) break;
+      PlaySelectSound(ctx, base);
+      m.joining = m.matches[row].host;
+      m.error.clear();
+      m.entered = true;
+      REXKRNL_INFO("GEONLINE joining {}", m.joining);
+      ge::plugins::OnlineJoin(m.matches[row].id);
+      SetOnlineStep(OnlineStep::Joining);
+      break;
+    }
+  }
+}
+
+// Each controller poll.
+void OnlineMenuTick(uint8_t* base, uint32_t menu) {
+  OnlineMenu& m = g_online_menu;
+  OnlineLeaveTick(base);
+  const bool address_current = TitleAddressCurrent(base);
+  if (menu != m.last_menu) {
+    if (menu == kMenuModes) {  // the row is chosen again from here
+      LeaveOnline();
+      m.on = false;
+    } else if (menu == kMenuCreateJoin) {  // back from the lobby, or from the list
+      LeaveOnline();
+    }
+    m.error.clear();
+    m.last_menu = menu;
+  }
+  if (m.step != OnlineStep::Hosting) return;
+  if (menu != kMenuCreateJoin) {
+    SetOnlineStep(OnlineStep::None);
+    return;
+  }
+  std::string text;
+  const int state = ge::plugins::OnlineState(text);
+  if (state == GE_ONLINE_BUSY) return;
+  if (state != GE_ONLINE_IN) {
+    LeaveOnline();
+    m.error = text.empty() ? "Could not create the match." : text;
+  } else if (address_current && LD32(base, kSessionState) == 0 && LD32(base, kMenuNext) == 0xFFFFFFFFu) {
+    REXKRNL_INFO("GEONLINE hosting: the game creates its match");
+    SetOnlineStep(OnlineStep::None);
+    base[kCreatedHere] = 1;
+    ST32(base, kMenuNext, kMenuCreate);
+  }
+}
+}  // namespace
+
+// Titles while the page was opened from the online row (ge_str_lookup).
+uint32_t ge_online_title(uint8_t* base, uint32_t id) {
+  if (!g_online_menu.on || (id != 0x9D38u && id != 0x9D39u && id != 0x9D76u)) return id;
+  if (!EnsureGuestBlocks(base)) return id;
+  std::string name = ge::plugins::OnlineEntry();
+  for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  const uint32_t to = id == 0x9D38u ? kTxtOnlineCreate : id == 0x9D39u ? kTxtOnlineJoin : kTxtOnlineTitle;
+  SetCustomText(base, to, id == 0x9D38u ? "CREATE " + name + " GAME:" : id == 0x9D39u ? "JOIN " + name + " GAME:" : name);
+  return to;
+}
+
+// Multiplayer Modes, draw: the third row, as the game draws the two above
+// (r31 = it is pointed at).
+void ge_online_draw_entry(PPCRegister& r31) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  const std::string entry = ge::plugins::OnlineEntry();
+  if (entry.empty() || !EnsureGuestBlocks(base)) return;
+  const uint64_t hover = r31.u64;
+  GuestFrame frame(*ctx);
+  SetCustomText(base, kTxtOnlineEntry, entry);
+  const uint32_t label = LookupText(*ctx, base, kTxtOnlineEntry);
+  ctx->r3.u64 = label;
+  ctx->r4.u64 = hover;
+  ctx->r5.u64 = 1;
+  ctx->r6.u64 = 0;
+  sub_820F5558(*ctx, base);
+}
+
+// Multiplayer Modes, update: r3 = select was pressed below the second row. Then
+// as the System Link row does (0x820F280C); the branch after it is always taken.
+void ge_online_select(PPCRegister& r3) {
+  if (!r3.u32 || ge::plugins::OnlineEntry().empty()) return;
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  g_online_menu.on = true;
+  g_online_menu.error.clear();
+  GuestFrame frame(*ctx);
+  ctx->r3.u64 = 1;
+  sub_82160598(*ctx, base);
+  ST32(base, kModeIsNetwork, 1);
+  ST32(base, kMenuNext, kMenuCreateJoin);
+}
+
+// Create or Join Match, update: r3 = select was pressed on the row.
+void ge_online_create_press(PPCRegister& r3) {
+  OnlineMenu& m = g_online_menu;
+  if (!m.on || !r3.u32) return;
+  r3.u64 = 0;  // the page goes on once the mod hosts (OnlineMenuTick)
+  std::string text;
+  if (m.step == OnlineStep::Hosting || m.leaving_ms || ge::plugins::OnlineState(text) != GE_ONLINE_READY) return;
+  m.error.clear();
+  m.entered = true;
+  ge::plugins::OnlineHost();
+  SetOnlineStep(OnlineStep::Hosting);
+}
+void ge_online_join_press(PPCRegister& r3) {
+  if (g_online_menu.on && g_online_menu.step == OnlineStep::Hosting) r3.u64 = 0;
+}
+
+// Create or Join Match, draw: under the two rows.
+void ge_online_draw_status(PPCRegister& /*r3*/) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  if (!g_online_menu.on || !EnsureGuestBlocks(base)) return;
+  const std::string text = OnlineStatusText();
+  if (text.empty()) return;
+  GuestFrame frame(*ctx);
+  DrawOnlineText(*ctx, base, frame.sp, text, 170.0f);
+}
+
+// The join screen, draw: the mod's matches, or what is going on.
+void ge_online_draw_matches(PPCRegister& /*r3*/) {
+  PPCContext* ctx; uint8_t* base; getcb(ctx, base);
+  OnlineMenu& m = g_online_menu;
+  if (!m.on || LD32(base, kLanState) != kOnlineList || !EnsureGuestBlocks(base)) return;
+  GuestFrame frame(*ctx);
+  const uint32_t sp = frame.sp;
+  std::string status = OnlineStatusText();
+  if (m.step != OnlineStep::Listing) {
+    DrawOnlineText(*ctx, base, sp, status, kOnlineRowY);
+    return;
+  }
+  std::string ignored;
+  if (status.empty() && m.matches.empty() && ge::plugins::OnlineState(ignored) == GE_ONLINE_READY)
+    status = m.listed ? "No open matches." : "Searching for games...";
+  const int hover = OnlineRowAt(base);
+  float y = kOnlineRowY;
+  for (size_t i = 0; i < m.matches.size(); ++i, y += kOnlineStep) {
+    const auto& match = m.matches[i];
+    const uint32_t id = kTxtOnlineRow + uint32_t(i);
+    SetCustomText(base, id, match.host + "   " + std::to_string(match.players) + "/" + std::to_string(match.max_players));
+    const uint32_t label = LookupText(*ctx, base, id);
+    if (static_cast<int>(i) == hover) {
+      int w = 0, h = 0;
+      MeasureText(*ctx, base, sp, label, w, h);
+      DrawBox(*ctx, base, 50, kOnlineX - 2.0f, y, kOnlineX + float(w) + 3.0f, y + 15.0f);
+    }
+    DrawText(*ctx, base, sp, label, kOnlineX, y + 1.0f, 255);
+  }
+  if (!status.empty()) DrawOnlineText(*ctx, base, sp, status, m.matches.empty() ? y : y + 6.0f);
+}
+
+bool OnlineJoinShown() { return g_online_menu.on; }
+// The join screen opened from the online row: true, after its update.
+bool OnlineJoinScreen(PPCContext& ctx, uint8_t* base) {
+  if (!g_online_menu.on) return false;
+  const uint64_t keep3 = ctx.r3.u64;
+  {
+    GuestFrame frame(ctx);
+    OnlineJoinUpdate(ctx, base);
+  }
+  ctx.r3.u64 = keep3;
+  return true;
+}
+
+namespace ge {
+void OnlinePollTick(uint8_t* base, uint32_t menu) { OnlineMenuTick(base, menu); }
+}  // namespace ge
 
 // --- Player card (menu 37): the local player's name can be changed ---------
 // In the LAN lobby, selecting your own name opens your player card (draw
@@ -2912,8 +3277,10 @@ void ToggleClientReady(PPCContext& ctx, uint8_t* base) {
 namespace ge {
 // Each controller poll: outside the lobby nothing is pending.
 void MatchOptionsTableTick(uint8_t* base);  // below
+void OnlinePollTick(uint8_t* base, uint32_t menu);  // above: a mod's online matches
 void LobbyPollTick(uint8_t* base, uint32_t menu) {
   MatchOptionsTableTick(base);
+  OnlinePollTick(base, menu);
   if (menu == 31u || menu == 37u) return;
   g_client_ready = false;
   g_countdown_ms = 0;

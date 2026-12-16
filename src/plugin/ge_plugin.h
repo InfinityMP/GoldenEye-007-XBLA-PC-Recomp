@@ -95,6 +95,39 @@ typedef struct GePluginPage {
   void (*field_set)(void* user, int action, const char* text);
 } GePluginPage;
 
+/* ---- Online matches in the Multiplayer menu ------------------------------------------------------
+ * online_set() adds a row under "LAN or Virtual LAN", named `entry`, that opens the same Create Match /
+ * Join Match page. The plugin finds the players; the game still makes and joins the match itself, over
+ * the plugin's System Link transport:
+ *   Create Match: host(), and once state() is IN the game creates its match;
+ *   Join Match:   matches() is listed; the one picked is join()ed, and once state() is IN the game
+ *                 looks for the host's match and joins it.
+ * The transport must be active while state() is IN. leave() is called when the player goes back.
+ * All of it runs on the game's menu thread, every frame while shown: return quickly, never block. */
+enum {
+  GE_ONLINE_OFF = 0,   /* not possible now: the text says why */
+  GE_ONLINE_READY = 1, /* can host or join; a text here is why the last host() or join() failed */
+  GE_ONLINE_BUSY = 2,  /* from the host() or join() call until it is IN, or failed */
+  GE_ONLINE_IN = 3     /* hosting, or joined and the host can be reached */
+};
+typedef struct GeOnlineMatch {
+  uint32_t id;
+  char host[32]; /* the host's name, UTF-8 */
+  int players, max_players;
+} GeOnlineMatch;
+typedef struct GePluginOnline {
+  uint32_t size; /* sizeof(GePluginOnline) */
+  void* user;
+  const char* entry; /* at most 24 characters */
+  /* GE_ONLINE_*, and a line for the player in text ("" for none). */
+  int (*state)(void* user, char* text, uint32_t text_size);
+  /* The open matches; their count, or -1 while they were not read yet. */
+  int (*matches)(void* user, GeOnlineMatch* out, int max);
+  void (*host)(void* user);
+  void (*join)(void* user, uint32_t id);
+  void (*leave)(void* user);
+} GePluginOnline;
+
 typedef struct GePluginApi {
   uint32_t size;    /* sizeof(GePluginApi) of the running game */
   uint32_t version; /* GE_PLUGIN_API_VERSION of the running game */
@@ -142,6 +175,10 @@ typedef struct GePluginApi {
    * go: the player's own name again. One plugin holds the lock: the first. Any thread; the game takes
    * the change at its next input poll. */
   void (*lock_player_name)(GePlugin* self, const char* name);
+
+  /* Online matches in the Multiplayer menu (above); NULL removes them. One plugin has the row: the
+   * first. Returns 1 when set. */
+  int (*online_set)(GePlugin* self, const GePluginOnline* online);
 } GePluginApi;
 
 #define GE_PLUGIN_HAS(api, field) \
