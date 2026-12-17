@@ -71,13 +71,16 @@ void RecoverInterruptedSwap(const Paths& p);
 bool GameRunning(const Paths& p);
 
 // -------------------------------------------------------------- sources --
-// Extracted: the package's files unpacked by another tool (default.xex and the
-// rest at the top of the folder), as RecompLauncher's Easy Setup may pass it.
+// Extracted: the package's files unpacked by another tool (the game program,
+// default.xex or a .xex of any other name, encrypted as the package carries it
+// or decrypted, and the rest at the top of the folder), as RecompLauncher's
+// Easy Setup may pass it, or that .xex itself.
 enum class SourceKind { Package, PreviousInstall, Extracted };
 struct Source {
   SourceKind kind = SourceKind::Package;
   fs::path path;       // the package file, a previous install's resources (or Game) folder, or the extracted folder
   uint64_t bytes = 0;  // package size, or the size of the game data to copy
+  fs::path program;    // an extracted folder's .xex, when that file was chosen (else found in the folder)
 };
 // The folder the game data is copied from (previous install or extracted folder).
 fs::path SourceData(const Source& s);

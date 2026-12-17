@@ -31,6 +31,9 @@ namespace {
 constexpr uint32_t kTitleId = 0x584108A9;
 constexpr uint32_t kContentType = 0x000D0000;  // Xbox LIVE Arcade title
 constexpr const char* kXexSha256 = "00B9197180CB044142DD78F2591FF721B1884F1B87ACA5B566A325770054B8FA";
+// The same build decrypted by a tool that extracts packages (the form ReXGlue's
+// code generator reads): a folder extracted that way holds this one.
+constexpr const char* kDecryptedXexSha256 = "038A3808477DA4A3644D634AACAC63B9C19E913B77DFFCC22960FB6780F93C04";
 const char* const kRequiredGameFiles[] = {"default.xex", "ArcadeInfo.xml", "music.xwb", "sfx.xwb",
                                           "files/loc/english/title/default.str"};
 const char* const kRuntimeFiles[] = {"GoldenEye 007", "librexruntime.so", "librexgpu-xenos.so"};
@@ -567,11 +570,46 @@ bool CheckPreviousInstall(const fs::path& folder, fs::path* game_dir, uint64_t* 
   return false;
 }
 
+bool KnownXex(const std::string& hash) { return hash == kXexSha256 || hash == kDecryptedXexSha256; }
+
+bool IsXex(const fs::path& path) {
+  std::string ext = path.extension().string();
+  for (char& c : ext)
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  return ext == ".xex";
+}
+
+bool IsProgramName(const char* name) { return fs::path(name) == fs::path("default.xex"); }
+
+// The .xex files at the top of a folder.
+std::vector<fs::path> XexFilesIn(const fs::path& folder) {
+  std::vector<fs::path> found;
+  std::error_code ec;
+  for (fs::directory_iterator it(folder, kSkipDenied, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code type_ec;
+    if (it->is_regular_file(type_ec) && IsXex(it->path())) found.push_back(it->path());
+  }
+  return found;
+}
+
+// An extracted folder's game program: default.xex, else its one .xex (the
+// extracting tool or the player named it), else the one of several that is
+// the supported build. Empty when there is none.
+fs::path ProgramIn(const fs::path& folder) {
+  if (FileExists(folder / "default.xex")) return folder / "default.xex";
+  const std::vector<fs::path> xex = XexFilesIn(folder);
+  if (xex.size() == 1) return xex.front();
+  for (const fs::path& f : xex)
+    if (KnownXex(HashFile(f))) return f;
+  return xex.empty() ? fs::path() : xex.front();
+}
+
 bool CheckExtracted(const fs::path& folder) {
   for (const char* name : kRequiredGameFiles) {
+    if (IsProgramName(name)) continue;  // the program may have another name
     if (!FileExists(folder / name)) return false;
   }
-  return true;
+  return !XexFilesIn(folder).empty();
 }
 
 std::vector<Source> SourcesIn(const fs::path& chosen, std::string* why) {
@@ -579,6 +617,16 @@ std::vector<Source> SourcesIn(const fs::path& chosen, std::string* why) {
   std::error_code ec;
   const fs::path path = fs::absolute(chosen, ec);
   if (FileExists(path)) {
+    if (IsXex(path)) {  // an extracted folder's program: the folder, with this file as its program
+      const fs::path folder = path.parent_path();
+      if (!CheckExtracted(folder)) {
+        *why = "That .xex is not beside the game's other files (ArcadeInfo.xml, music.xwb, sfx.xwb and the files "
+               "folder). Choose the folder you extracted the package to, or the package itself.";
+        return found;
+      }
+      found.push_back({SourceKind::Extracted, folder, FolderBytes(folder), path});
+      return found;
+    }
     uint64_t bytes = 0;
     if (CheckPackageHeader(path, why, &bytes)) found.push_back({SourceKind::Package, path, bytes});
     return found;
@@ -755,6 +803,11 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   std::vector<fs::path> previous_files;
   const fs::path previous_assets = SourceData(source);
   const std::string copy_name = source.kind == SourceKind::Extracted ? "extracted folder" : "previous install";
+  fs::path program;  // a copied folder's game program
+  auto is_program = [&](const fs::path& f) {
+    return !program.empty() && f.parent_path() == previous_assets && f.filename() == program.filename();
+  };
+  auto other_program = [&](const fs::path& f) { return f.parent_path() == previous_assets && IsXex(f) && !is_program(f); };
   if (source.kind == SourceKind::Package) {
     std::string why;
     std::wstring read_why;
@@ -779,19 +832,27 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
     total = package->total_file_bytes();
     for (const stfs::Entry& e : package->entries()) total_files += e.directory ? 0 : 1;
   } else {
+    // an extracted folder's program may have any name (and be decrypted); it is copied in as default.xex
+    program = source.kind == SourceKind::Extracted && !source.program.empty() ? source.program
+              : source.kind == SourceKind::Extracted                          ? ProgramIn(previous_assets)
+                                                                              : previous_assets / "default.xex";
     for (const char* name : kRequiredGameFiles) {
-      if (!FileExists(previous_assets / name))
-        return bad_source("The " + copy_name + " is missing " + name + ". Choose your Xbox 360 package instead.");
+      const fs::path need = IsProgramName(name) ? program : previous_assets / name;
+      if (need.empty() || !FileExists(need))
+        return bad_source("The " + copy_name + " is missing " +
+                          (IsProgramName(name) ? std::string("the game program (a .xex file)") : std::string(name)) +
+                          ". Choose your Xbox 360 package instead.");
     }
-    const std::string hash = HashFile(previous_assets / "default.xex");
-    Log(copy_name + " default.xex SHA-256 " + hash);
-    if (hash != kXexSha256)
+    const std::string hash = HashFile(program);
+    Log(copy_name + " " + program.filename().string() + " SHA-256 " + hash);
+    if (!KnownXex(hash))
       return bad_source("The " + copy_name +
                         " holds a different build of the game program than the one this port was made from. "
                         "Choose your Xbox 360 package instead.");
     for (fs::recursive_directory_iterator it(previous_assets, kSkipDenied, ec), end; !ec && it != end;
          it.increment(ec)) {
       std::error_code type_ec;
+      if (other_program(it->path())) continue;  // another .xex beside the program
       if (it->is_regular_file(type_ec) && it->path().filename() != kMarkerName) {
         previous_files.push_back(it->path());
         total += it->file_size(type_ec);
@@ -850,7 +911,8 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
     package.reset();  // the package is closed before anything else happens
   } else {
     for (const fs::path& file : previous_files) {
-      const fs::path target = p.staging / file.lexically_relative(previous_assets);
+      // the program goes in under the name the game reads it by
+      const fs::path target = is_program(file) ? p.staging / "default.xex" : p.staging / file.lexically_relative(previous_assets);
       fs::create_directories(target.parent_path(), ec);
       if (!CopyOne(file, target, &cancel, progress)) {
         if (cancel.load()) return cancelled();
@@ -866,7 +928,8 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
   for (const char* name : kRequiredGameFiles) {
     if (!FileExists(p.staging / name)) return fail(std::string("After importing, ") + name + " is missing.");
   }
-  if (HashFile(p.staging / "default.xex") != kXexSha256)
+  const std::string imported = HashFile(p.staging / "default.xex");
+  if (!KnownXex(imported))
     return fail("The imported default.xex does not match the package. The disk may be failing; try again.");
 
   // 4. PC wording in the menus. A failure only leaves the Xbox wording.
@@ -875,7 +938,7 @@ ImportResult Import(const Paths& p, const Source& source, const fs::path& saves_
 
   // 5. The marker goes in last, so only a complete copy is ever "installed".
   const std::string marker = std::string("version = ") + kVersion + "\nsource = " + Describe(source) +
-                             "\ndefault_xex_sha256 = " + kXexSha256 + "\n";
+                             "\ndefault_xex_sha256 = " + imported + "\n";
   if (!WriteAll(p.staging / kMarkerName, marker)) return fail("Could not write to resources/.import.");
   if (cancel.load()) return cancelled();
 
